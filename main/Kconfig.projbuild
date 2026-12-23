@@ -4,13 +4,13 @@ config WIFI_SSID
     string "WiFi SSID"
     default "myssid"
     help
-	SSID (network name) for the example to connect to.
+	SSID used until one has been entered on the serial console and saved in flash.
 
 config WIFI_PASSWORD
     string "WiFi Password"
     default "mypassword"
     help
-	WiFi password (WPA or WPA2) for the example to use.
+	Password that goes with the SSID above.
 
 config EXAMPLE_USE_TFT
     bool "Use TFT display after analouge aquisition"

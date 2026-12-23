@@ -1,693 +1,701 @@
-#include "analog.h"
-#include <esp_adc/adc_oneshot.h>
-#include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
-#include "freertos/task.h"
-#include <driver/gpio.h>
-#include <esp_err.h>
-//#include "esp_adc_cal.h"
-#include "app-config.h"
-#include "sdkconfig.h"
-#define USE_SEMA 1
-#include "soc/efuse_reg.h"
-#include "esp_private/esp_int_wdt.h"
-//#include "hal/adc_types.h"
-#include <driver/adc.h>
-#include "esp_rom_gpio.h"
-#include "esp_adc_cal.h"
-
-#ifdef CONFIG_ESP32S2_DEFAULT_CPU_FREQ_MHZ
-#define CPU_FREQ CONFIG_ESP32S2_DEFAULT_CPU_FREQ_MHZ
-#else
-#define CPU_FREQ CONFIG_ESP32_DEFAULT_CPU_FREQ_MHZ
-#endif
-
-TrigType_t gAnalogTrigType=Invalid;
-
-void setAnalogTrig(TrigType_t trig_type) {
-    gAnalogTrigType=trig_type;
-}
-
-
-int trig_pin=-1;
-
-//At initialization, you need to configure all 8 pins a GPIOs, e.g. by setting them all as inputs:
-
-TrigState_t g_trig_state=Stopped;
-
-TrigState_t get_trig_state(){
-    return(g_trig_state);
-}
-void setup_digital() {
-   // Also setup analogue
-   adc1_config_width(ADC_WIDTH_BIT_12);
-   adc1_config_channel_atten(ADC1_CHANNEL_0,ADC_ATTEN_DB_0);
-
-#ifdef RMT_PULSES
-   gpio_pad_select_gpio(PULSE_PIN);
-   gpio_set_direction(PULSE_PIN,GPIO_MODE_OUTPUT);
-   gpio_pullup_en(PULSE_PIN);
-   int level=gpio_get_level(PULSE_PIN);
-   printf("Level is %d\n",level);
-#endif
-
-  for (int i = 0; i < 16; i++) {
-
-    if ((PARALLEL_0 +i == UART_OUTPUT_PIN)  || (PARALLEL_0 +i == UART_RX_PIN)) 
-    {
-        // If uart output is enabled, we do not set those pins at input
-#ifndef UART_TEST_OUTPUT 
-        gpio_set_pull_mode(PARALLEL_0 +i,GPIO_FLOATING);
-#else
-        printf("No input on pin %d because of uart testsignal D%d!\n",PARALLEL_0 +i,i);
-#endif
-    } else if (PARALLEL_0 +i == PULSE_PIN) 
-    {
-#ifndef RMT_PULSES
-        gpio_set_direction(PARALLEL_0 +i,GPIO_MODE_INPUT);
-        gpio_set_pull_mode(PARALLEL_0 +i,GPIO_FLOATING);
-#else
-        printf("No input on pin %d because of rmt testsignal D%d!\n",PARALLEL_0 +i,i);
-#endif
-
-     }
-#if 0
-     else if ((PARALLEL_0 +i)==PIXEL_LEDC_PIN)
-     {
-        printf("No input because of pixelclock on pin %d D%d!\n",PARALLEL_0 +i,i);
-     }
-#endif     
-     else {
-         // Skip unused pins
-         if (((PARALLEL_0 +i)!=20) && ((PARALLEL_0 +i)!=24) && ((PARALLEL_0 +i)!=28) && ((PARALLEL_0 +i)!=29)) {
-            esp_rom_gpio_pad_select_gpio(PARALLEL_0 +i);
-            gpio_set_direction( PARALLEL_0 + GPIO_NUM_0 +i,GPIO_MODE_INPUT);
-            gpio_set_pull_mode( PARALLEL_0 + GPIO_NUM_0 +i,GPIO_FLOATING);
-         }
-    }
-  }
-}
-
-//After that, you can use the following functions to set the 8 pins as inputs or outputs, and to read the input values and write the output values:
-// Saved for reference
-
-// Not sure where to find these
-// Remove if you do
-#define GPIO_BASE_ADDR ((uintptr_t)0x60004000)
-#define GPIO_IN_REG  0x3FF4403C
-#define GPIO_OUT_REG 0x3FF44004 
-// #define GPIO_ENABLE_REG      ((uintptr_t)(GPIO_BASE_ADDR + 0x020))
-#define GPIO_ENABLE_W1TS_REG ((uintptr_t)(GPIO_BASE_ADDR + 0x024))
-#define GPIO_ENABLE_W1TC_REG ((uintptr_t)(GPIO_BASE_ADDR + 0x028))
-
-
-
-void parallel_set_inputs(void) {
-  REG_WRITE(GPIO_ENABLE_W1TC_REG, 0xFF << PARALLEL_0);
-}
-
-void parallel_set_outputs(void) {
-  REG_WRITE(GPIO_ENABLE_W1TS_REG, 0xFF << PARALLEL_0);
-}
-
-inline uint16_t parallel_read(void) {
-  uint32_t input = REG_READ(GPIO_IN_REG);
-  uint16_t ret=input >> PARALLEL_0;
-
-  return (ret);
-}
-void parallel_write(uint8_t value) {
-  uint32_t output =
-    (REG_READ(GPIO_OUT_REG) & ~(0xFF << PARALLEL_0)) | (((uint32_t)value) << PARALLEL_0);
-
-  REG_WRITE(GPIO_OUT_REG, output);
-}
-
-/*Note: Different ESP32 modules may have different reference voltages varying from
- * 1000mV to 1200mV. Use #define GET_VREF to route v_ref to a GPIO
+/*
+ * Software sampler and trigger for the Rigol emulation.
+ *
+ * One task samples CH1/CH2 (ADC one-shot) and 16 logic inputs (GPIO input
+ * registers) on a fixed time grid given by the timebase: 100 samples per
+ * division, i.e. sample period = time scale / 100.
+ *
+ * Capture works like a real scope: samples go into a ring buffer while the
+ * trigger is armed. Once the pre-trigger part is filled, an edge on the
+ * trigger source (CH1, CH2 or D0..D15, with hysteresis for the analog
+ * channels) fixes the trigger point; the post-trigger part is then filled and
+ * the ring is published so the trigger sits at the screen centre, shifted by
+ * the timebase offset. AUTO sweep forces a capture when no edge comes, NORMAL
+ * waits, SINGLE captures once and stops.
+ *
+ * When neither CH1 nor CH2 is needed, fast time scales use capture_fast(): a
+ * loop in IRAM that reads the GPIO input register on a grid of CPU cycles.
+ *
+ * Portable between ESP32, ESP32-S3 and ESP32-S31 (IDF >= 5.x).
  */
-#define V_REF   1100
-#define ADC1_TEST_CHANNEL (ADC1_CHANNEL_0)
-      //GPIO 36
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "analog.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "esp_cpu.h"
+#include "esp_attr.h"
+#include "esp_rom_sys.h"
+#include <math.h>
+#include "driver/gpio.h"
+#include "esp_adc/adc_oneshot.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "soc/gpio_reg.h"
+#include "soc/soc.h"
+#include "soc/soc_caps.h"
+#include "hal/adc_ll.h"
+#include "hal/adc_hal_common.h"
+#include "app-config.h"
 
-uint8_t analouge_values[NUM_SAMPLES];
+static const char *TAG = "sampler";
 
-int analouge_in_values[NUM_SAMPLES];
+static const int8_t logic_pins[16] = LOGIC_PINS;
 
-uint16_t digital_in_values[NUM_SAMPLES];
+#if SOC_ADC_ATTEN_NUM > 1
+#define CH_ATTEN ADC_ATTEN_DB_12       // ~0-3.1 V
+#else
+#define CH_ATTEN ADC_ATTEN_DB_0        // ESP32-S31: single input range, 0-2 V
+#endif
+#define ADC_FULL_SCALE ((1 << ADC_LL_RTC_MAX_BITWIDTH) - 1)
 
-// Every 20 th value is the clock count
-uint16_t cc_and_digital[NUM_SAMPLES*20];
+// ---------------------------------------------------------------- settings
+float ch1_scale_value = 0.5f;           // V/div
+float ch1_offset_value = -1.65f;        // V
+float ch2_scale_value = 0.5f;
+float ch2_offset_value = -1.65f;
 
+static volatile bool ch_on[2] = { true, true };
+static volatile bool ch_inv[2] = { false, false };
 
-int sample_point;
+static volatile int trig_src = TRIG_SRC_CH1;
+static volatile TrigType_t trig_slope = Pos;
+static volatile float trig_level_v = 1.65f;
+static volatile sweep_t sweep = SWEEP_AUTO;
+static volatile float time_offset_s = 0.0f;
+static volatile bool force_trig = false;
+static volatile uint32_t cfg_gen = 0;           // bumped by every setting that changes a capture
 
+static int maxSamples = 1400;
+static int64_t sample_period_ns = 100000;          // 10 ms/div default
 
-SemaphoreHandle_t xSemaphore = NULL;
+// ---------------------------------------------------------------- buffers
+// Ring buffers written while capturing
+static union {
+    int16_t  mv[2][NUM_SAMPLES];
+    uint32_t raw[NUM_SAMPLES];                  // capture_fast(): GPIO input register
+} ring;
+#define ring_mv ring.mv
+static uint16_t ring_dig[NUM_SAMPLES];
+// Published capture, read by SCPI and the display
+static uint8_t  analog_bytes[2][NUM_SAMPLES];  // Rigol byte format, 127 = centre
+static uint16_t digital_in_values[NUM_SAMPLES];
+static volatile int last_samples = 0;
+static int64_t pub_period_ns = 100000;
+static SemaphoreHandle_t pub_mutex;            // held while a capture is published or sent
 
-// https://randomnerdtutorials.com/esp32-pinout-reference-gpios/
-// TODO, use DMA  , adc_set_i2s_data_source, 
-// Also allow setting parameters from sigrok
+static volatile TrigState_t g_trig_state = Stopped;
+static volatile bool stop_aq = false;
+static volatile bool single_shot = false;
+static TaskHandle_t sample_task = NULL;
+static volatile uint32_t capture_count = 0;
+static volatile float achieved_rate = 0;        // real ADC reads per second, last capture
 
-// A complete sample loop takes about 8000 cycles, will not go faster
-#define COUNT_FOR_SAMPLE CPU_FREQ * 10000*0.01
+// ---------------------------------------------------------------- ADC
+static adc_oneshot_unit_handle_t adc_handle;
+static const adc_channel_t adc_chan[2] = { ANALOG_CH1_CHAN, ANALOG_CH2_CHAN };
 
-int ccount_delay=COUNT_FOR_SAMPLE;
+static bool adc_cali_ok = false;
 
-void setTimescale(float scale){
+#if CONFIG_IDF_TARGET_ESP32S31
+// The S31 raw result is a vector of comparator bits with redundant weights
+// (2048, 1024, 512, 256, 256, 128, ...), not a number: it cannot be scaled or
+// interpolated, every sample goes through the bit weights. Range is 0..2 V.
+static adc_cali_handle_t cali_handle;
 
-  ccount_delay= CPU_FREQ *10000*scale;  // 160
-  printf("ccount_delay=%d\n",ccount_delay);
-
-}
-
-
-
-
-// This function can be used to find the true value for V_REF
-void route_adc_ref()
+static inline int raw_to_mv(int ch, int raw)
 {
-    esp_err_t status = adc_vref_to_gpio(ADC_UNIT_1,GPIO_NUM_25);
-    if (status == ESP_OK){
-        printf("v_ref routed to GPIO\n");
-    }else{
-        printf("failed to route v_ref\n");
+    int mv = 0;
+    if (adc_cali_ok && adc_cali_chan_raw_to_voltage(cali_handle, adc_chan[ch], raw, &mv) == ESP_OK) {
+        return mv;
     }
-    fflush(stdout);
+    // No calibration eFuses: nominal transfer function of IDF's S31 scheme.
+    // Even channels are the inverted (N) side of the differential input.
+    const int zero = 2197;
+    int code = (int)adc_hal_sw_weight_apply(ANALOG_CH1_UNIT, (uint32_t)raw);
+    if ((adc_chan[ch] & 1) == 0) code = code >= zero ? zero : 2 * zero - code;
+    return code * 4000 / 4393 - 2000;
 }
+#else
+// raw -> mV as a piecewise-linear table built once from the calibration
+// scheme, so the sampling loop does not call the calibration driver.
+#define CALI_SEGS 64
+static int32_t cali_mv[2][CALI_SEGS + 1];
 
-//-----------------------------------------------------------------------------
-// Read CCOUNT register.
-//-----------------------------------------------------------------------------
-// inline
-static  uint32_t get_ccount(void)
+static inline int raw_to_mv(int ch, int raw)
 {
-  uint32_t ccount;
+    if (raw < 0) raw = 0;
+    if (raw > ADC_FULL_SCALE) raw = ADC_FULL_SCALE;
+    const int step = (ADC_FULL_SCALE + 1) / CALI_SEGS;
+    int s = raw / step, f = raw % step;
+    return cali_mv[ch][s] + (cali_mv[ch][s + 1] - cali_mv[ch][s]) * f / step;
+}
+#endif
 
-  asm volatile ( "rsr     %0, ccount" : "=a" (ccount) );
-  return ccount;
+static inline int adc_read_mv_ch(int ch)
+{
+    int raw = 0;
+    if (adc_oneshot_read(adc_handle, adc_chan[ch], &raw) != ESP_OK) {
+        return 0;
+    }
+    return raw_to_mv(ch, raw);
 }
 
+static void setup_calibration(void)
+{
+#if CONFIG_IDF_TARGET_ESP32S31
+    adc_cali_line_fitting_config_t cfg = {
+        .unit_id = ANALOG_CH1_UNIT, .atten = CH_ATTEN, .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    adc_cali_ok = adc_cali_create_scheme_line_fitting(&cfg, &cali_handle) == ESP_OK;
+#else
+    adc_cali_handle_t cali = NULL;          // same unit and attenuation for both channels
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED     // ESP32-S3
+    adc_cali_curve_fitting_config_t cfg = {
+        .unit_id = ANALOG_CH1_UNIT, .chan = ANALOG_CH1_CHAN, .atten = CH_ATTEN, .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    adc_cali_ok = adc_cali_create_scheme_curve_fitting(&cfg, &cali) == ESP_OK;
+#else
+    adc_cali_line_fitting_config_t cfg = {
+        .unit_id = ANALOG_CH1_UNIT, .atten = CH_ATTEN, .bitwidth = ADC_BITWIDTH_DEFAULT,
+        .default_vref = 1100,               // mV, for old chips without calibration eFuses
+    };
+    adc_cali_ok = adc_cali_create_scheme_line_fitting(&cfg, &cali) == ESP_OK;
+#endif
+    const int step = (ADC_FULL_SCALE + 1) / CALI_SEGS;
+    for (int s = 0; s <= CALI_SEGS; s++) {
+        int raw = s * step, mv = 0;
+        if (raw > ADC_FULL_SCALE) raw = ADC_FULL_SCALE;
+        if (!adc_cali_ok || adc_cali_raw_to_voltage(cali, raw, &mv) != ESP_OK) {
+            mv = raw * 3300 / ADC_FULL_SCALE;
+        }
+        cali_mv[0][s] = cali_mv[1][s] = mv;
+    }
+#endif
+}
 
-uint32_t last_ccount=0;
-// inline
-static  uint32_t get_delta(void) {
-    uint32_t ret;
-    uint32_t new_ccount=get_ccount();
-    if (last_ccount<new_ccount) {
-        ret=new_ccount-last_ccount;
-       last_ccount=new_ccount;
-       return(ret);
+int logic_pin_gpio(int bit)
+{
+    return (bit >= 0 && bit < 16) ? logic_pins[bit] : -1;
+}
+
+void logic_pin_restore(int gpio)
+{
+    gpio_reset_pin(gpio);
+    gpio_set_direction(gpio, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(gpio, GPIO_FLOATING);
+}
+
+static inline uint16_t logic_read(void)
+{
+    uint64_t in = ((uint64_t)REG_READ(GPIO_IN1_REG) << 32) | REG_READ(GPIO_IN_REG);
+    uint16_t v = 0;
+    for (int i = 0; i < 16; i++) {
+        if (logic_pins[i] >= 0 && ((in >> logic_pins[i]) & 1)) {
+            v |= 1u << i;
+        }
+    }
+    return v;
+}
+
+static void setup_io(void)
+{
+    for (int i = 0; i < 16; i++) {
+        int pin = logic_pins[i];
+        if (pin < 0) continue;
+        logic_pin_restore(pin);
+    }
+
+    adc_oneshot_unit_init_cfg_t unit_cfg = { .unit_id = ANALOG_CH1_UNIT };
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&unit_cfg, &adc_handle));
+    adc_oneshot_chan_cfg_t chan_cfg = {
+        .atten = CH_ATTEN,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_handle, ANALOG_CH1_CHAN, &chan_cfg));
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_handle, ANALOG_CH2_CHAN, &chan_cfg));
+    setup_calibration();
+    ESP_LOGI(TAG, "CH1 on GPIO%d, CH2 on GPIO%d, calibration %s", ANALOG_CH1_GPIO, ANALOG_CH2_GPIO,
+             adc_cali_ok ? "on" : "off");
+}
+
+// ---------------------------------------------------------------- settings API
+void setTimescale(float scale)
+{
+    int64_t p = llround((double)scale * 1e9 / 100.0);
+    if (p < 10) p = 10;
+    sample_period_ns = p;
+    cfg_gen++;
+    ESP_LOGI(TAG, "timescale %g s/div -> sample period %lld ns", scale, (long long)p);
+}
+
+void set_mem_depth(int depth)
+{
+    if (depth <= 0) return;
+    maxSamples = depth < NUM_SAMPLES ? depth : NUM_SAMPLES;
+    cfg_gen++;
+}
+int get_mem_depth(void) { return maxSamples; }
+
+void trig_set_source(int src) { if (src >= TRIG_SRC_CH1 && src <= TRIG_SRC_D0 + 15) { trig_src = src; cfg_gen++; } }
+int trig_get_source(void) { return trig_src; }
+void trig_set_slope(TrigType_t s) { if (s == Pos || s == Neg || s == RiseFall) { trig_slope = s; cfg_gen++; } }
+TrigType_t trig_get_slope(void) { return trig_slope; }
+void trig_set_level(float v) { trig_level_v = v; cfg_gen++; }
+float trig_get_level(void) { return trig_level_v; }
+void trig_set_sweep(sweep_t s) { sweep = s; cfg_gen++; }
+sweep_t trig_get_sweep(void) { return sweep; }
+void trig_force(void) { force_trig = true; }
+void set_time_offset(float s) { time_offset_s = s; cfg_gen++; }
+float get_time_offset(void) { return time_offset_s; }
+void chan_set_display(int ch, bool on) { if (ch == 0 || ch == 1) ch_on[ch] = on; }
+bool chan_get_display(int ch) { return (ch == 0 || ch == 1) && ch_on[ch]; }
+void chan_set_invert(int ch, bool inv) { if (ch == 0 || ch == 1) ch_inv[ch] = inv; }
+bool chan_get_invert(int ch) { return (ch == 0 || ch == 1) && ch_inv[ch]; }
+
+TrigState_t get_trig_state(void) { return g_trig_state; }
+uint32_t get_capture_count(void) { return capture_count; }
+int64_t get_sample_period_ns(void) { return sample_period_ns; }
+void capture_lock(void) { if (pub_mutex) xSemaphoreTake(pub_mutex, portMAX_DELAY); }
+void capture_unlock(void) { if (pub_mutex) xSemaphoreGive(pub_mutex); }
+float get_achieved_rate(void) { return achieved_rate; }
+
+// Number of samples before the trigger point, from the timebase offset:
+// the screen centre is at trigger time + offset.
+static int pre_trigger_samples(int n, int64_t period)
+{
+    int pre = n / 2 - (int)(time_offset_s * 1e9f / (float)period);
+    if (pre < 0) pre = 0;
+    if (pre > n - 1) pre = n - 1;
+    return pre;
+}
+
+// Time of the first published sample relative to the trigger
+float get_xorigin(void)
+{
+    int n = last_samples > 0 ? last_samples : maxSamples;
+    return -(float)pre_trigger_samples(n, pub_period_ns) * (float)pub_period_ns * 1e-9f;
+}
+
+// ---------------------------------------------------------------- conversion
+static float ch_scale(int ch) { float s = ch ? ch2_scale_value : ch1_scale_value; return s > 0.0001f ? s : 0.5f; }
+static float ch_offset(int ch) { return ch ? ch2_offset_value : ch1_offset_value; }
+
+static uint8_t mv_to_byte(int ch, int mv)
+{
+    float volts = mv / 1000.0f;
+    if (ch_inv[ch]) volts = -volts;
+    float v = (volts + ch_offset(ch)) / ch_scale(ch) * 25.0f + 127.0f;
+    if (v < 0) v = 0;
+    if (v > 255) v = 255;
+    return (uint8_t)v;
+}
+
+static float byte_to_volts(int ch, uint8_t b)
+{
+    float v = ((int)b - 127) / 25.0f * ch_scale(ch) - ch_offset(ch);
+    return ch_inv[ch] ? -v : v;
+}
+
+// ---------------------------------------------------------------- capture
+// Wait until 'deadline' (us). Sleeps when far away, spins when close.
+static inline void wait_until(int64_t deadline)
+{
+    for (;;) {
+        int64_t left = deadline - esp_timer_get_time();
+        if (left <= 0 || stop_aq) return;
+        if (left > 2000) {
+            TickType_t ticks = pdMS_TO_TICKS(left / 1000 - 1);
+            vTaskDelay(ticks > 0 ? ticks : 1);
+        }
+    }
+}
+
+#define AUTO_TIMEOUT_US   300000    // AUTO sweep: force a capture after this
+#define WAIT_YIELD_US      20000    // while waiting for a trigger, give the CPU away this often
+
+// Edge detector with hysteresis for analog sources
+typedef struct {
+    int level_mv, hyst_mv;
+    bool armed_up, armed_down;
+    int prev_dig;
+} edge_t;
+
+static void edge_init(edge_t *e, int src)
+{
+    e->level_mv = 0;
+    e->hyst_mv = 0;
+    if (src <= TRIG_SRC_CH2) {
+        e->level_mv = (int)(trig_level_v * 1000.0f);
+        e->hyst_mv = (int)(ch_scale(src) * 1000.0f * 0.1f);   // 0.1 div
+        if (e->hyst_mv < 10) e->hyst_mv = 10;
+    }
+    e->armed_up = e->armed_down = false;
+    e->prev_dig = -1;
+}
+
+static bool edge_check(edge_t *e, int src, TrigType_t slope, int mv, uint16_t dig)
+{
+    bool up = false, down = false;
+    if (src <= TRIG_SRC_CH2) {
+        if (mv < e->level_mv - e->hyst_mv) e->armed_up = true;
+        if (mv > e->level_mv + e->hyst_mv) e->armed_down = true;
+        if (e->armed_up && mv >= e->level_mv) { up = true; e->armed_up = false; }
+        if (e->armed_down && mv <= e->level_mv) { down = true; e->armed_down = false; }
     } else {
-        ret=0xffffffff-last_ccount + new_ccount;
-        last_ccount=new_ccount;
-        return (ret);
-    }
-
-}
-
-/*
-NOTE: When read as unsigned decimals, each byte should have a value of between 15 and 240. 
-The top of the LCD display of the scope represents byte value 25 and the bottom is 225. 
-
-• <Volts_Div>  : Returned time/div value from scope
-• <Raw_Byte>: Raw byte from array
-• <Vert_Offset>  : Returned Vertical offset value from scope
-
-For each point, to get the amplitude (A) of the waveform in volts (V):
-
-A(V) = [(240 -<Raw_Byte> ) * (<Volts_Div> / 25) - [(<Vert_Offset> + <Volts_Div> * 4.6)]] 
-
-We use vert_offset=0
-Volts_Div=4 i think.
-
-A(V) = [(240 -<Raw_Byte> ) * (<Volts_Div> / 25) - (<Volts_Div> * 4.6)] 
-
-A(V) +  (<VD> * 4.6) = [(240 -<Raw_Byte> ) * (<VD> / 25) ] 
-
-AV/VD + 4.6/VD = (240 - R) / 25
-
-(AV/VD + 4.6/VD ) *25 = 240 - R 
-
-<Raw_Byte> = 240 -  25*( A(V)/VD + 4.6/VD) 
-
-*/
-#define VD 0.5
-
-uint8_t voltage_to_RawByte(uint32_t voltage) {
-    //uint8_t ret=240 - 25*(voltage/(1000.0*VD) +4.6/VD) ;
-    uint8_t ret=127 - (voltage-1200) /50.0 ;
-
-    return(ret);
-}
-
-int* get_sample_values() {
-    /*
-    Use this for calibrated values
-
-    esp_adc_cal_characteristics_t characteristics;
-    esp_adc_cal_get_characteristics(V_REF, ADC_ATTEN_DB_0, ADC_WIDTH_BIT_12, &characteristics);
-
-    TODO,
-    Use esp_adc_cal_characterize()
-
-    */
-/*
-    sample_point=0;
-    for(int i=0;i<NUM_SAMPLES;i++) {
-      uint32_t mv= analouge_in_values[sample_point];  //esp_adc_cal_raw_to_voltage(analouge_in_values[sample_point]	, &characteristics);
-        analouge_in_values[sample_point]=mv;
-        sample_point++;
-    }
-*/
-    sample_point=0;
-    return analouge_in_values;
-}
-//  if (ccount_delay<8000) 
-void move_analog_data() {
-   int min=35000;
-   int max=-35000;
-
-    for(int i=0;i<NUM_SAMPLES;i++) {
-        if (min>analouge_in_values[i]) {
-            min=analouge_in_values[i];
+        int b = (dig >> (src - TRIG_SRC_D0)) & 1;
+        if (e->prev_dig >= 0) {
+            up = !e->prev_dig && b;
+            down = e->prev_dig && !b;
         }
-        if (max<analouge_in_values[i]) {
-            max=analouge_in_values[i];
-        }
+        e->prev_dig = b;
     }
-    if (max==0) {
-        max=1;
-    }
-
-    if (ccount_delay<8000) {
-        int sampleIx=0;
-        uint32_t oneSample_time=0;
-        int delta=0;
-        // First time around we get a cache miss, then delays becomes stable
-        for (int sample_point=20;sample_point<(NUM_SAMPLES*19) && (sampleIx<NUM_SAMPLES);sample_point+=20) {
-            oneSample_time=cc_and_digital[sample_point+20]/20;
-            for (int j=1;j<20;j++) {
-                delta+=oneSample_time;
-                if(delta>ccount_delay) {
-                       analouge_values[sampleIx]=127+(110*(analouge_in_values[sample_point/20]-(max/2))/max);
-                       sampleIx++;
-                       delta-=ccount_delay;
-                }
-            }       
-            //printf(" %d %d\n",sampleIx,cc_and_digital[sample_point]);
-        }
-
-    } else {
-        int sample_ix=0;
-        printf("min,max,%d,%d\n",min,max);
-        // We compress values to get max output, dont rely on actual measured values!!
-        for(int i=0;i<NUM_SAMPLES;i++) {
-            //uint32_t mv=esp_adc_cal_raw_to_voltage(analouge_in_values[sample_point], &characteristics);
-            analouge_values[sample_ix]=127+(110*(analouge_in_values[sample_ix]-(max/2))/max);   
-            //analouge_values[sample_ix]=voltage_to_RawByte(analouge_in_values[sample_ix]);
-            sample_ix++;
-        }
-    }
-
-}
-
-uint8_t* get_values() {
-  /*
-    esp_adc_cal_characteristics_t characteristics;
-    esp_adc_cal_get_characteristics(V_REF, ADC_ATTEN_DB_0, ADC_WIDTH_BIT_12, &characteristics);
-
-    sample_point=0;
-    */
-  
-    return analouge_values;
-};
-
-bool single_shot=false;
-
-bool stop_aq=false;
-
-uint16_t* get_digital_values() {
-    stop_aq=true;
-    if (ccount_delay<8000) { 
-        printf("RESAMP\n");
-        // Resample to desired rate
-        int sampleIx=0;
-        uint32_t oneSample_time=0;
-        int delta=0;
-        // First time around we get a cache miss, then delays becomes stable
-        for (int sample_point=20;sample_point<(NUM_SAMPLES*19) && (sampleIx<NUM_SAMPLES);sample_point+=20) {
-            oneSample_time=cc_and_digital[sample_point+20]/20;
-            for (int j=1;j<20;j++) {
-                delta+=oneSample_time;
-                if(delta>ccount_delay) {
-                       digital_in_values[sampleIx]=cc_and_digital[sample_point+j];
-                       //printf(" %d-",j); 
-                       sampleIx++;
-                       delta-=ccount_delay;
-                }
-            }       
-            //printf(" %d %d\n",sampleIx,cc_and_digital[sample_point]);
-        }
-    }
-   return digital_in_values;
-}
-
-static int maxSamples=NUM_SAMPLES;
-
-void set_mem_depth(int depth) {
-    if (depth<NUM_SAMPLES) {
-        maxSamples=depth;
+    switch (slope) {
+    case Pos: return up;
+    case Neg: return down;
+    default:  return up || down;
     }
 }
 
+typedef enum { CAP_DONE, CAP_STOPPED, CAP_RESTART } cap_result_t;
 
-void stop_aquisition() {
-    stop_aq=true;
-}
+// Capture one frame into the ring. A setting changed while waiting for the
+// trigger restarts the frame with the new settings, like a real scope.
+static cap_result_t capture_frame(int n, int64_t period, int *trig_k_out, bool *triggered_out)
+{
+    const uint32_t gen = cfg_gen;
+    const int pre = pre_trigger_samples(n, period);
+    const int post = n - pre;                 // samples from the trigger point on
+    const int src = trig_src;
+    const TrigType_t slope = trig_slope;
+    const bool on0 = ch_on[0] || src == TRIG_SRC_CH1;
+    const bool on1 = ch_on[1] || src == TRIG_SRC_CH2;
+    edge_t edge;
+    edge_init(&edge, src);
 
+    int64_t start = esp_timer_get_time();
+    const int64_t pre_us = pre * period / 1000;
+    int64_t give_up = start + pre_us + AUTO_TIMEOUT_US;
+    int64_t next_yield = start + pre_us + WAIT_YIELD_US;
+    int trig_k = -1;
+    bool triggered = false;
+    int reads = 0;
+    int16_t a0 = 0, a1 = 0, prev_a0 = 0, prev_a1 = 0;
+    uint16_t prev_d = 0;
 
-void waitForAnalogTrig() {
-    uint32_t voltage;
-    g_trig_state=Waiting;
-    sample_point=0;
-    bool trig=false;
-    printf("Waiting for analog trigger %d\n",gAnalogTrigType);
-    uint32_t avreage=0;
+    int k = 0;                                 // next slot to fill
+    while (!stop_aq) {
+        wait_until(start + (int64_t)k * period / 1000);
+        int64_t now = esp_timer_get_time();
+        uint16_t d = logic_read();
+        if (on0) a0 = adc_read_mv_ch(0);
+        if (on1) a1 = adc_read_mv_ch(1);
+        reads++;
 
-    while (sample_point<=10)
-    {
-        voltage = adc1_get_raw(ADC1_TEST_CHANNEL);
+        // A read that comes late lands in the slot of the time it was taken.
+        // Slots skipped on the way hold the previous sample, so an edge shows
+        // up in the slot where it was seen - the trigger slot for the trigger edge.
+        int slot = (int)((now - start) * 1000 / period);
+        if (slot < k) slot = k;
+        if (trig_k >= 0 && slot > trig_k + post - 1) slot = trig_k + post - 1;
+        for (int s = (slot - k >= n ? slot - n + 1 : k); s < slot; s++) {
+            int r = s % n;
+            ring_dig[r] = prev_d;
+            ring_mv[0][r] = prev_a0;
+            ring_mv[1][r] = prev_a1;
+        }
+        int r = slot % n;
+        ring_dig[r] = d;
+        ring_mv[0][r] = a0;
+        ring_mv[1][r] = a1;
+        prev_d = d; prev_a0 = a0; prev_a1 = a1;
+        k = slot + 1;
 
-        //voltage = adc1_to_voltage(ADC1_TEST_CHANNEL, &characteristics);
-
-        __asm__("MEMW");  
-        analouge_in_values[sample_point++]=voltage;
-    }
-    for (int i=0;i<10;i++) {
-        avreage+=analouge_in_values[i]/10;
-    }
-    sample_point=0;
-    int accumulated_ccount=0;
-
-    while (!trig) {
-            while (accumulated_ccount<ccount_delay) {
-                // vTaskDelay(200 / portTICK_PERIOD_MS);
-                taskYIELD();
-                accumulated_ccount+=get_delta();
-                if (stop_aq==true) {
-                    break;
+        if (trig_k < 0 && cfg_gen != gen) {
+            return CAP_RESTART;
+        }
+        if (trig_k < 0) {
+            bool hit = edge_check(&edge, src, slope, src == TRIG_SRC_CH2 ? a1 : a0, d);
+            if (slot >= pre) {
+                if (hit) {
+                    trig_k = slot;
+                    triggered = true;
+                } else if (force_trig || (sweep == SWEEP_AUTO && now > give_up)) {
+                    trig_k = slot;              // AUTO / :TFORce: take what is there
+                    force_trig = false;
+                } else if (now > next_yield) {
+                    // NORMAL/SINGLE may wait forever: let the idle task run.
+                    if (now - start > pre_us + 50000) g_trig_state = Waiting;
+                    vTaskDelay(1);              // an edge during the gap is caught after it
+                    next_yield = esp_timer_get_time() + WAIT_YIELD_US;
                 }
             }
-        __asm__("MEMW");  
-        voltage = adc1_get_raw(ADC1_TEST_CHANNEL);
-        if (abs(voltage-avreage)>20) {
-            trig=true;
         }
-
-        analouge_in_values[sample_point]=voltage;
-
-        sample_point++;
-        if (sample_point>=NUM_SAMPLES) {
-            sample_point=0;
+        if (trig_k >= 0 && k >= trig_k + post) {
+            break;
         }
     }
-    
-    // Move captured data before trigger to buffer
-    int trig_point=sample_point-20;
-    if (trig_point<0) {
-        trig_point=0;
-    } else {
-        for (int j=0;j<20;j++) {
-            analouge_in_values[j]=analouge_in_values[j+trig_point];
-        }
-        sample_point=20;
-    }
+    if (stop_aq) return CAP_STOPPED;
+
+    int64_t span = esp_timer_get_time() - start;
+    if (span > 0) achieved_rate = reads * 1e6f / (float)span;
+    *trig_k_out = trig_k - pre;               // ring slot of the first published sample
+    *triggered_out = triggered;
+    return CAP_DONE;
 }
 
+#if FAST_DIGITAL
+// Digital-only capture for fast time scales. The CPU does nothing else than
+// reading the GPIO input register every 'cyc' cycles, with interrupts off on
+// this core (Wi-Fi is on the other one), in slices short enough for the
+// interrupt watchdog. When the time scale asks for more than the loop can do,
+// each sample is repeated 'rep' times, so the time axis stays right.
+#define FAST_MAX_CAPTURE_US 40000               // longer captures use capture_frame()
+#define FAST_SLICE_US       40000               // extra time to wait for the trigger
+static int fast_min_ns = 250;                   // raised when the loop turns out to be slower
 
-
-//int time_called=0;;
-void sample_thread(void *param) {
-
-  
-    TaskHandle_t *notify_task=(TaskHandle_t *)param;
-
-    for (int i=0;i<NUM_SAMPLES;i++) {
-        digital_in_values[i]=0;
+// Returns the ring index of the oldest sample, -1 without a trigger, -2 if too slow.
+static int IRAM_ATTR __attribute__((noinline)) fast_loop(int n, int pre, uint32_t cyc, uint32_t slice,
+                                                         uint32_t up, uint32_t down, bool force)
+{
+    uint32_t *const buf = ring.raw;
+    const uint32_t start = esp_cpu_get_cycle_count();
+    uint32_t next = start, prev = REG_READ(GPIO_IN_REG);
+    int idx = 0, k = 0, end = 0x7fffffff;
+    while (k < end) {
+        while ((int32_t)(esp_cpu_get_cycle_count() - next) < 0) { }
+        const uint32_t v = REG_READ(GPIO_IN_REG);
+        buf[idx] = v;
+        if (++idx == n) idx = 0;
+        if (end == 0x7fffffff && k >= pre) {
+            if (force || (v & ~prev & up) || (~v & prev & down)) end = k + n - pre;
+            else if (next - start > slice) return -1;
+        }
+        prev = v;
+        k++;
+        next += cyc;
     }
+    // 'next' is where the clock should be now: more than 2 samples late is too slow
+    if ((int32_t)(esp_cpu_get_cycle_count() - next) > (int32_t)(2 * cyc)) return -2;
+    return idx;
+}
 
-    //Init ADC and Characteristics
-    /*
-    esp_adc_cal_characteristics_t characteristics;
-    adc1_config_width(ADC_WIDTH_BIT_12);
-    adc1_config_channel_atten(ADC1_TEST_CHANNEL, ADC_ATTEN_DB_11);
-    esp_adc_cal_get_characteristics(V_REF, ADC_ATTEN_DB_11, ADC_WIDTH_BIT_12, &characteristics);
-    */
-#if 0
-    uint32_t voltage;
-    while(1){
-        voltage = adc1_to_voltage(ADC1_TEST_CHANNEL, &characteristics);
-        printf("%d mV\n",voltage);
-        vTaskDelay(pdMS_TO_TICKS(1000));
+static uint16_t raw_to_logic(uint32_t in)
+{
+    uint16_t v = 0;
+    for (int i = 0; i < 16; i++) {
+        if (logic_pins[i] >= 0 && ((in >> logic_pins[i]) & 1)) v |= 1u << i;
     }
+    return v;
+}
+
+static bool fast_usable(int n, int64_t period)
+{
+    return !ch_on[0] && !ch_on[1] && trig_src >= TRIG_SRC_D0 && n * period <= FAST_MAX_CAPTURE_US * 1000LL;
+}
+
+// Captures and publishes one frame
+static cap_result_t capture_fast(int n, int64_t period, bool *triggered)
+{
+    const uint32_t gen = cfg_gen;
+    const int pre = pre_trigger_samples(n, period);
+    const int gpio = logic_pins[trig_src - TRIG_SRC_D0];
+    const uint32_t bit = gpio >= 0 ? 1u << gpio : 0;
+    const TrigType_t slope = trig_slope;
+    const int mhz = esp_rom_get_cpu_ticks_per_us();
+    const int64_t begin = esp_timer_get_time();
+    static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+
+    for (;;) {
+        if (stop_aq) return CAP_STOPPED;
+        if (cfg_gen != gen) return CAP_RESTART;
+        const int rep = period >= fast_min_ns ? 1 : (int)((fast_min_ns + period - 1) / period);
+        const int fpre = (pre + rep - 1) / rep, fn = fpre + (n - pre + rep - 1) / rep;
+        const uint32_t cyc = (uint32_t)(period * rep * mhz / 1000);
+        const int64_t waited = esp_timer_get_time() - begin;
+        const bool force = force_trig || (sweep == SWEEP_AUTO && waited > AUTO_TIMEOUT_US);
+        const uint32_t slice = (uint32_t)((fpre * period * rep / 1000 + FAST_SLICE_US) * mhz);
+
+        portENTER_CRITICAL(&mux);
+        int first = fast_loop(fn, fpre, cyc, slice, slope != Neg ? bit : 0, slope != Pos ? bit : 0, force);
+        portEXIT_CRITICAL(&mux);
+
+        if (first == -2 && fast_min_ns < 2000) {
+            fast_min_ns += fast_min_ns / 4;
+            ESP_LOGW(TAG, "loop too slow, now %d ns per sample", fast_min_ns);
+            vTaskDelay(1);
+            continue;
+        }
+        if (first == -1) {
+            if (waited > 50000) g_trig_state = Waiting;
+            vTaskDelay(1);                      // let the idle task run
+            continue;
+        }
+        if (first < 0) first = 0;
+        force_trig = false;
+        *triggered = !force;
+        achieved_rate = 1e9f / (float)(period * rep);
+
+        capture_lock();
+        const uint8_t zero[2] = { mv_to_byte(0, 0), mv_to_byte(1, 0) };
+        for (int j = 0; j < n; j++) {
+            int s = j - pre + fpre * rep;       // on the grid of 'period', trigger at fpre * rep
+            digital_in_values[j] = raw_to_logic(ring.raw[(first + s / rep) % fn]);
+        }
+        memset(analog_bytes[0], zero[0], n);
+        memset(analog_bytes[1], zero[1], n);
+        pub_period_ns = period;
+        last_samples = n;
+        capture_unlock();
+        return CAP_DONE;
+    }
+}
 #endif
 
-    uint32_t voltage;
-
-    uint32_t ccount;
-
-    int accumulated_ccount=0;
-    // Initate
-    uint32_t test=get_delta();
-    //printf("%d\n",test);
-    //test=get_delta();
-    //printf("%d\n",test);
-    test=get_delta();
-    //printf("%d\n",test);
-    const TickType_t xMaxBlockTime = pdMS_TO_TICKS( 10 );
-    bool got_sem=false;
-
-#if USE_SEMA
-    if (xSemaphoreTake(xSemaphore,xMaxBlockTime)) {
-       got_sem=true;
+static void publish(int first, int n, int64_t period)
+{
+    capture_lock();
+    for (int j = 0; j < n; j++) {
+        int r = (first + j) % n;
+        digital_in_values[j] = ring_dig[r];
+        analog_bytes[0][j] = mv_to_byte(0, ring_mv[0][r]);
+        analog_bytes[1][j] = mv_to_byte(1, ring_mv[1][r]);
     }
-#endif
+    pub_period_ns = period;
+    last_samples = n;
+    capture_unlock();
+}
 
-#define DUMMY EFUSE_BLK0_RDATA3_REG
-
+static void sample_thread(void *param)
+{
+    (void)param;
+    int64_t logged_period = -1;
     do {
-        sample_point=0;
+        int n = maxSamples;
+        int64_t period = sample_period_ns;
+        int first;
+        bool triggered;
+        if (g_trig_state == Stopped) g_trig_state = Running;
+        cap_result_t res;
+#if FAST_DIGITAL
+        const bool fast = fast_usable(n, period);
+        if (fast) res = capture_fast(n, period, &triggered);
+        else
+#else
+        const bool fast = false;
+#endif
+        res = capture_frame(n, period, &first, &triggered);
+        if (res == CAP_STOPPED) break;
+        if (res == CAP_RESTART) continue;
+        if (!fast) publish(first, n, period);
+        capture_count++;
+        g_trig_state = triggered ? Triggered : Auto;
 
-        test=get_delta();
-
-        int breakout=0;
-        if (gAnalogTrigType!=Invalid) {
-            waitForAnalogTrig();
-        } else {
-            if (trig_pin>=0) {
-                g_trig_state=Waiting;
-                printf("Waiting for trigger %d\n",trig_pin);
-                uint16_t tmp=parallel_read();
-                tmp=parallel_read();
-                uint16_t next=parallel_read();
-
-                while ((((1<<trig_pin) & tmp)==((1<<trig_pin) & next)) && (stop_aq==false)) {
-                    uint32_t dummy = REG_READ(DUMMY);
-                    // Check if value changed
-                    next=parallel_read();
-                    if (breakout++>10000) {
-                        next=!tmp;
-                    }
-                }
-                printf("Trigged at %d %X %X\n",breakout,tmp,next);
-            }
+        if (period != logged_period) {
+            logged_period = period;
+            ESP_LOGI(TAG, "%speriod %lld ns (%.0f S/s requested), achieved %.0f S/s%s",
+                     fast ? "fast digital, " : "", (long long)period, 1e9 / period, achieved_rate,
+                     achieved_rate * period < 0.9e9 ? " - samples repeated" : "");
         }
-
-        g_trig_state=Running;
-
-
-        test=get_delta();
-
-        if (ccount_delay<8000) { 
-            printf("-----------------------\n");
-
-            // Disable  C callable interrupts 
-            //portMUX_TYPE myMutex = portMUX_INITIALIZER_UNLOCKED;
-            //taskENTER_CRITICAL(&myMutex);
-            while (sample_point<NUM_SAMPLES*19) {
-
-                // Every 20 th value is the lower 16 bits of the clock count
-                test=get_delta();
-                cc_and_digital[sample_point]= test & 0xffff;
-                //digital_in_values[sample_point+1]= test >> 16;
-                // The dummy reads are to create a delay and for workaround
-                uint32_t dummy = REG_READ(DUMMY);
-                __asm__("MEMW");
-                cc_and_digital[sample_point+1]=parallel_read();
-                dummy = REG_READ(DUMMY);
-                __asm__("MEMW");
-                cc_and_digital[sample_point+2]=parallel_read();
-                dummy = REG_READ(DUMMY);
-                __asm__("MEMW");
-                cc_and_digital[sample_point+3]=parallel_read();
-                dummy = REG_READ(DUMMY);
-                __asm__("MEMW");    
-                cc_and_digital[sample_point+4]=parallel_read();
-                dummy = REG_READ(DUMMY);
-                __asm__("MEMW");
-                cc_and_digital[sample_point+5]=parallel_read();
-                dummy = REG_READ(DUMMY);          
-                __asm__("MEMW");
-                cc_and_digital[sample_point+6]=parallel_read();
-                dummy = REG_READ(DUMMY);
-                __asm__("MEMW");          
-                cc_and_digital[sample_point+7]=parallel_read();
-                dummy = REG_READ(DUMMY);          
-                __asm__("MEMW");
-                cc_and_digital[sample_point+8]=parallel_read();
-                dummy = REG_READ(DUMMY);          
-                __asm__("MEMW");
-                cc_and_digital[sample_point+9]=parallel_read();
-                dummy = REG_READ(DUMMY);          
-                __asm__("MEMW");
-                cc_and_digital[sample_point+10]=parallel_read();
-                dummy = REG_READ(DUMMY);          
-                __asm__("MEMW");
-                cc_and_digital[sample_point+11]=parallel_read();
-                dummy = REG_READ(DUMMY);          
-                __asm__("MEMW");
-                cc_and_digital[sample_point+12]=parallel_read();
-                dummy = REG_READ(DUMMY);          
-                __asm__("MEMW");
-                cc_and_digital[sample_point+13]=parallel_read();
-                dummy = REG_READ(DUMMY);          
-                __asm__("MEMW");
-                cc_and_digital[sample_point+14]=parallel_read();
-                dummy = REG_READ(DUMMY);
-                __asm__("MEMW"); 
-                cc_and_digital[sample_point+15]=parallel_read();
-                dummy = REG_READ(DUMMY);
-                __asm__("MEMW");          
-                cc_and_digital[sample_point+16]=parallel_read();
-                dummy = REG_READ(DUMMY);
-                __asm__("MEMW");          
-                cc_and_digital[sample_point+17]=parallel_read();
-                dummy = REG_READ(DUMMY);
-                __asm__("MEMW");
-                cc_and_digital[sample_point+18]=parallel_read();
-                dummy = REG_READ(DUMMY);          
-                __asm__("MEMW");
-                cc_and_digital[sample_point+19]=parallel_read();
-
-                // TDOD, RAW analouge values, this confuses timing
-                voltage = adc1_get_raw(ADC1_TEST_CHANNEL);
-                analouge_in_values[sample_point/20]=voltage;
-                taskYIELD();
-
-                sample_point+=20;
-            }
-            //end critical section
-            //taskEXIT_CRITICAL(&myMutex);
-
-        } else {
-    
-            printf("ooooooooooooooooo\n");
-
-            sample_point=0;
-            // cache
-            //digital_in_values[sample_point]=parallel_read();
-            //digital_in_values[NUM_SAMPLES/2]=parallel_read();
-
-            while (sample_point<maxSamples && (stop_aq==false)) {
-                while (accumulated_ccount<ccount_delay) {
-                    // vTaskDelay(2000 / portTICK_PERIOD_MS);
-                    taskYIELD();
-                    accumulated_ccount+=get_delta();
-                    if (stop_aq==true) {
-                        break;
-                    }
-                }
-                // Max digital..
-                voltage = adc1_get_raw(ADC1_TEST_CHANNEL);
-
-                //voltage = adc1_to_voltage(ADC1_TEST_CHANNEL, &characteristics);
-
-                __asm__("MEMW");  
-                digital_in_values[sample_point]=parallel_read();
-                uint32_t dummy = REG_READ(DUMMY);
-                //sample_point++;
-                analouge_in_values[sample_point++]=voltage;
-                //if (time_called++%100==0) {
-                //    printf("-%d\n",accumulated_ccount);    
-                //}
-
-                accumulated_ccount-=ccount_delay;
-            }
+        if (sweep == SWEEP_SINGLE || single_shot) {
+            break;
         }
+        vTaskDelay(pdMS_TO_TICKS(20));       // let the client fetch the frame
+    } while (!stop_aq);
 
-        move_analog_data();
-        printf("++++++++++++++++++++\n");
-        g_trig_state=Triggered;
-        // Make sure analog and digital data is from same sample run
-        if (gAnalogTrigType==Invalid) {
-            vTaskDelay(200 / portTICK_PERIOD_MS);
-        }
-
-    } while  (stop_aq==false && single_shot==false);
-    g_trig_state=Stopped;
-
-    #if USE_SEMA
-        if (got_sem) {
-            xSemaphoreGive(xSemaphore);
-        }
-        vTaskDelete(NULL);
-    #endif
-return;
+    g_trig_state = Stopped;
+    sample_task = NULL;
+    vTaskDelete(NULL);
 }
 
-//  xTaskCreatePinnedToCore(&sample_thread, "sample_thread", 4096, NULL, 20, NULL, 1);
-
-
-
-void start_sampling(bool single) {
-
-    if (xSemaphore==NULL) {
-        setup_digital();
-        xSemaphore = xSemaphoreCreateMutex();
+void start_sampling(bool single)
+{
+    static bool io_ready = false;
+    if (!io_ready) {
+        pub_mutex = xSemaphoreCreateMutex();
+        setup_io();
+        io_ready = true;
     }
-    stop_aq=false;
+    single_shot = single;
+    if (sample_task != NULL) {
+        return;                 // already running, just update mode
+    }
+    stop_aq = false;
+    g_trig_state = Running;
+    // ESP32-S31: core 0, like the esp_timer task. The PHY's PLL tracking timer reads the
+    // temperature sensor, which shares the SAR ADC power control. With the
+    // sampler on the other core the two spun on the shared lock until the
+    // interrupt watchdog fired. Classic ESP32: core 1, away from Wi-Fi.
+    xTaskCreatePinnedToCore(sample_thread, "sample", 4096, NULL, 5, &sample_task, SAMPLER_CORE);
+}
 
-    if (single) {
-          single_shot=true;
+void stop_aquisition(void)
+{
+    stop_aq = true;
+}
+
+bool samples_finnished(void)
+{
+    return sample_task == NULL || g_trig_state == Triggered || g_trig_state == Auto;
+}
+
+// ---------------------------------------------------------------- measurements
+// Frequency of a source in the published frame: rising crossings of the
+// middle level (with hysteresis) for analog, rising edges for digital.
+float measure_frequency(int src)
+{
+    int n = last_samples;
+    if (n < 3) return 0;
+    int first = -1, last = -1, edges = 0;
+    if (src <= TRIG_SRC_CH2) {
+        const uint8_t *b = analog_bytes[src];
+        int lo = 255, hi = 0;
+        for (int i = 0; i < n; i++) { if (b[i] < lo) lo = b[i]; if (b[i] > hi) hi = b[i]; }
+        if (hi - lo < 4) return 0;
+        int mid = (lo + hi) / 2, h = (hi - lo) / 8;
+        bool armed = false;
+        for (int i = 0; i < n; i++) {
+            if (b[i] < mid - h) armed = true;
+            else if (armed && b[i] >= mid) {
+                armed = false;
+                if (first < 0) first = i; else edges++;
+                last = i;
+            }
+        }
     } else {
-          single_shot=false;
+        int bit = src - TRIG_SRC_D0;
+        for (int i = 1; i < n; i++) {
+            if (!((digital_in_values[i - 1] >> bit) & 1) && ((digital_in_values[i] >> bit) & 1)) {
+                if (first < 0) first = i; else edges++;
+                last = i;
+            }
+        }
     }
-
-#if USE_SEMA
-    xTaskCreatePinnedToCore(&sample_thread, "sample_thread", 4096, NULL, 20, &xHandlingTask, 1);
-#else
-    sample_thread(NULL);
-#endif
+    if (edges < 1 || last <= first) return 0;
+    return edges * 1e9f / ((last - first) * (float)pub_period_ns);
 }
 
-bool samples_finnished() {
-    bool ret=false;
-    if (xSemaphore==NULL) {
-        setup_digital();
-        xSemaphore = xSemaphoreCreateMutex();
+// :TLHAlf - trigger level to the middle of the trigger source's last frame
+void trig_level_50(void)
+{
+    int src = trig_src, n = last_samples;
+    if (src > TRIG_SRC_CH2 || n <= 0) return;
+    uint8_t lo = 255, hi = 0;
+    for (int i = 0; i < n; i++) {
+        uint8_t b = analog_bytes[src][i];
+        if (b < lo) lo = b;
+        if (b > hi) hi = b;
     }
-
-#if 0
-    const TickType_t xMaxBlockTime = pdMS_TO_TICKS( 100000 );
-
-    if (xSemaphoreTake(xSemaphore,xMaxBlockTime)) {
-        ret=true;
-        xSemaphoreGive(xSemaphore);
-    }
-#else
-        ret=true;
-#endif
-
-    return ret;
+    float a = byte_to_volts(src, lo), b = byte_to_volts(src, hi);
+    trig_level_v = (a + b) / 2;
+    cfg_gen++;
 }
+
+uint8_t *get_values(void) { return analog_bytes[0]; }
+uint8_t *get_values_ch(int ch) { return analog_bytes[ch ? 1 : 0]; }
+uint16_t *get_digital_values(void) { return digital_in_values; }
+int get_last_sample_count(void) { return last_samples; }

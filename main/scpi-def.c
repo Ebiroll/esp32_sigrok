@@ -37,8 +37,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include "scpi/scpi.h"
 #include "scpi-def.h"
+#include "display.h"
+#include "siggen.h"
 
 #define START_SAMPLE_TASK 1
 
@@ -51,7 +54,6 @@ int32_t memLen=1400;
 
 int wav_read_position=0;
 
-extern int trig_pin;
 
 
 
@@ -528,8 +530,7 @@ are 1 or 2.
 }
 
 
-float ch1_scale_value;
-float ch2_scale_value;
+// ch1/ch2 scale and offset live in analog.c
 
 static scpi_result_t set_chan1_scal(scpi_t * context) {
 
@@ -611,10 +612,83 @@ When Scale <=100mV
 the range of <Offset>
 is -2V ~ +2V
 */
-    SCPI_ResultFloat(context, 0.0f);
+    SCPI_ResultFloat(context, ch1_offset_value);
 
 
     return SCPI_RES_OK;
+}
+
+static scpi_result_t chan2_offset(scpi_t * context) {
+    SCPI_ResultFloat(context, ch2_offset_value);
+    return SCPI_RES_OK;
+}
+
+static scpi_result_t set_chan1_offset(scpi_t * context) {
+    SCPI_ParamFloat(context, &ch1_offset_value, TRUE);
+    return SCPI_RES_OK;
+}
+
+static scpi_result_t set_chan2_offset(scpi_t * context) {
+    SCPI_ParamFloat(context, &ch2_offset_value, TRUE);
+    return SCPI_RES_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Signal generator, Rigol "-S" model commands: :SOURce<n>:...
+// ---------------------------------------------------------------------------
+static int src_channel(scpi_t * context) {
+    int32_t n[1] = { 1 };
+    SCPI_CommandNumbers(context, n, 1, 1);
+    return n[0];
+}
+
+static scpi_result_t gen_func(scpi_t * context) {
+    const char *p; size_t len;
+    if (!SCPI_ParamCharacters(context, &p, &len, TRUE)) return SCPI_RES_ERR;
+    siggen_func_t f = SIGGEN_SINE;
+    if (len >= 3 && !strncasecmp(p, "SQU", 3)) f = SIGGEN_SQUARE;
+    else if (len >= 3 && !strncasecmp(p, "RAM", 3)) f = SIGGEN_RAMP;
+    else if (len >= 2 && !strncasecmp(p, "DC", 2)) f = SIGGEN_DC;
+    siggen_set_func(src_channel(context), f);
+    return SCPI_RES_OK;
+}
+static scpi_result_t gen_funcQ(scpi_t * context) {
+    siggen_state_t st;
+    if (!siggen_get(src_channel(context), &st)) return SCPI_RES_ERR;
+    SCPI_ResultMnemonic(context, siggen_func_name(st.func));
+    return SCPI_RES_OK;
+}
+static scpi_result_t gen_freq(scpi_t * context) {
+    float v; if (!SCPI_ParamFloat(context, &v, TRUE)) return SCPI_RES_ERR;
+    siggen_set_freq(src_channel(context), v); return SCPI_RES_OK;
+}
+static scpi_result_t gen_freqQ(scpi_t * context) {
+    siggen_state_t st; if (!siggen_get(src_channel(context), &st)) return SCPI_RES_ERR;
+    SCPI_ResultFloat(context, st.freq); return SCPI_RES_OK;
+}
+static scpi_result_t gen_ampl(scpi_t * context) {
+    float v; if (!SCPI_ParamFloat(context, &v, TRUE)) return SCPI_RES_ERR;
+    siggen_set_vpp(src_channel(context), v); return SCPI_RES_OK;
+}
+static scpi_result_t gen_amplQ(scpi_t * context) {
+    siggen_state_t st; if (!siggen_get(src_channel(context), &st)) return SCPI_RES_ERR;
+    SCPI_ResultFloat(context, st.vpp); return SCPI_RES_OK;
+}
+static scpi_result_t gen_offs(scpi_t * context) {
+    float v; if (!SCPI_ParamFloat(context, &v, TRUE)) return SCPI_RES_ERR;
+    siggen_set_offset(src_channel(context), v); return SCPI_RES_OK;
+}
+static scpi_result_t gen_offsQ(scpi_t * context) {
+    siggen_state_t st; if (!siggen_get(src_channel(context), &st)) return SCPI_RES_ERR;
+    SCPI_ResultFloat(context, st.offset); return SCPI_RES_OK;
+}
+static scpi_result_t gen_outp(scpi_t * context) {
+    scpi_bool_t on; if (!SCPI_ParamBool(context, &on, TRUE)) return SCPI_RES_ERR;
+    siggen_set_output(src_channel(context), on); return SCPI_RES_OK;
+}
+static scpi_result_t gen_outpQ(scpi_t * context) {
+    siggen_state_t st; if (!siggen_get(src_channel(context), &st)) return SCPI_RES_ERR;
+    SCPI_ResultBool(context, st.on); return SCPI_RES_OK;
 }
 
 static scpi_result_t chan1_coup(scpi_t * context) {
@@ -632,22 +706,55 @@ The double quotes are not returned.
 
 
 
-static scpi_result_t trig_edge_source(scpi_t * context) {
 
-/*
-Query 
-returns “CH1”, “CH2”, “EXT”, 
-“EXT5”or “DIGITAL”
-*/
-    if (trig_pin==1) {
-        SCPI_ResultMnemonic(context, "D1");
-    } else {
-        SCPI_ResultMnemonic(context, "D0");
+
+// Non-standard ":LA:PINS?": names of the pins behind D0..D15, separated by
+// commas, "-" for an input that has no pin on this chip.
+static scpi_result_t la_pins_query(scpi_t * context) {
+    char names[16 * 8];
+    int len = 0;
+    for (int i = 0; i < 16; i++) {
+        int gpio = logic_pin_gpio(i);
+        if (i) names[len++] = ',';
+        if (gpio >= 0) len += snprintf(names + len, sizeof(names) - len, "GPIO%d", gpio);
+        else names[len++] = '-';
     }
-
+    names[len] = 0;
+    SCPI_ResultMnemonic(context, names);
     return SCPI_RES_OK;
 }
 
+// Non-standard ":SYSTem:PINS?": the other pins, e.g. "CH1=GPIO36,GEN1=GPIO25,UART=GPIO4".
+// MDEP is the largest memory depth. What the chip does not have is left out.
+static scpi_result_t sys_pins_query(scpi_t * context) {
+    char s[120];
+    int len = snprintf(s, sizeof(s), "CH1=GPIO%d,CH2=GPIO%d,MDEP=%d",
+                       ANALOG_CH1_GPIO, ANALOG_CH2_GPIO, NUM_SAMPLES);
+#if SIGGEN_CHANNELS > 0
+    len += snprintf(s + len, sizeof(s) - len, ",GEN1=GPIO%d,GEN2=GPIO%d", DAC1_GPIO, DAC2_GPIO);
+#endif
+#if UART_TEST_OUTPUT
+    len += snprintf(s + len, sizeof(s) - len, ",UART=GPIO%d", UART_OUTPUT_PIN);
+#endif
+#if PWM_TEST_OUTPUT
+    len += snprintf(s + len, sizeof(s) - len, ",PWM=GPIO%d", PULSE_PIN);
+#endif
+    SCPI_ResultMnemonic(context, s);
+    return SCPI_RES_OK;
+}
+
+// Non-standard ":TEST:OUTPut ON|OFF": the UART and PWM test signals
+static scpi_result_t set_test_output(scpi_t * context) {
+    scpi_bool_t on;
+    if (!SCPI_ParamBool(context, &on, TRUE)) return SCPI_RES_ERR;
+    test_outputs_set(on);
+    return SCPI_RES_OK;
+}
+
+static scpi_result_t query_test_output(scpi_t * context) {
+    SCPI_ResultMnemonic(context, test_outputs_get() ? "1" : "0");
+    return SCPI_RES_OK;
+}
 
 static scpi_result_t la_stat_query(scpi_t * context) {
 
@@ -780,45 +887,8 @@ typedef enum {
 
 t_TrigSweep sweep=trig_auto;
 
-static scpi_result_t trig_swe(scpi_t * context) {
-   char *result;
-    size_t len;
- 
-    if (SCPI_ParamCharacters(context, &result, &len,TRUE)) {
-        printf("SET_SWEEP %s\n",result);
-
-        if (strncmp(result,"NORM",4)==0) 
-        {
-            printf("NORM\n");
-            sweep=trig_normal;
-        } else  if (strncmp(result,"AUTO",4)==0) {
-            printf("AUTO\n");
-            sweep=trig_auto;
-        } else  if (strncmp(result,"SING",4)==0) {
-            printf("SING\n");
-            sweep=trig_single;
-        }
-        return SCPI_RES_OK;
-    }
-
-    return SCPI_RES_OK;
-}
 
 
-static scpi_result_t query_trig_sweep(scpi_t * context) {
-    switch (sweep) {
-        case trig_normal:
-            SCPI_ResultMnemonic(context, "NORM");
-        break;
-        case trig_auto:
-            SCPI_ResultMnemonic(context, "AUTO");
-        break;
-        case trig_single:
-            SCPI_ResultMnemonic(context, "SING");
-        break;
-    }
-    return SCPI_RES_OK;
-}
 
 
 
@@ -835,17 +905,12 @@ static scpi_result_t query_trig_slope(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
-TrigType_t gSlopeTrigType=Pos;
 
 static scpi_result_t query_trig_edg_slope(scpi_t * context) {
     SCPI_ResultMnemonic(context, "POS");
     return SCPI_RES_OK;
 }
 
-static scpi_result_t set_trig_edg_slope(scpi_t * context) {
-    setAnalogTrig(Pos);
-    return SCPI_RES_OK;
-}
 
 
 
@@ -859,7 +924,7 @@ static scpi_result_t query_trig_edg_source(scpi_t * context) {
 // Set source
 static scpi_result_t trig_edg_source(scpi_t * context) {
 
-    char *result;
+    const char *result;
     size_t len;
     if (SCPI_ParamCharacters(context, &result, &len,TRUE)) {
         printf("Trig edge %s\n",result);
@@ -940,78 +1005,32 @@ if (times_called>10) {
 return SCPI_RES_OK;
 }
 
-unsigned char sample_data[14000+12];
 
 bool readDigital=false;
+// Non-standard source "DIG": all memLen samples as 16-bit words (D0-D7, D8-D15).
+// The standard "LA" source keeps returning memLen bytes, as the sigrok driver expects.
+bool readDigitalFull=false;
+int readChannel=0;      // 0 = CHAN1, 1 = CHAN2
 
 
 
 //http://int.rigol.com/File/TechDoc/20151218/MSO1000Z&DS1000Z_ProgrammingGuide_EN.pdf
 static scpi_result_t wav_data(scpi_t * context) {
-    const char * data;
-    //size_t len=1400;
-
-    //printf("wav_data ");
-#ifdef START_SAMPLE_TASK
-    samples_finnished();
-#endif
-
-    // SCPI_ResultArbitraryBlock(,1400) will add this header
-    // #90 0000 1400 1400
-
-
-#ifdef START_SAMPLE_TASK
-//
-
-if (readDigital) {
-    printf("DIG\n");
-    uint8_t* result=(uint8_t *)get_digital_values();
-    for (int i=0;i<memLen;i++) {
-        sample_data[i]=*result;
-        result++;
+    // Sent straight from the published capture, which stays unchanged meanwhile.
+    // Its own size counts: after a new memory depth the old capture stays until
+    // the next one is complete, or for good when stopped.
+    capture_lock();
+    int n = get_last_sample_count();
+    if (n < 1) n = memLen;                      // nothing captured yet
+    if (readDigitalFull) {
+        SCPI_ResultArbitraryBlock(context, get_digital_values(), 2 * n);    // little endian
+    } else if (readDigital) {
+        SCPI_ResultArbitraryBlock(context, get_digital_values(), n);
+    } else {
+        SCPI_ResultArbitraryBlock(context, get_values_ch(readChannel), n);
     }
-} else {
-    printf("ANAL\n");
-
-    uint8_t* result=get_values();
-    for (int i=0;i<memLen;i++) {
-        sample_data[i]=*result;
-        result++;
-    }
-
-}
-
-#else
-
-  if (readDigital) {
-    int fake=0xaa;
-    for (int i=0;i<14000;i+=1) {
-        //sprintf("%2X",&sample_data[i*2],(int)3.0*i/2048);
-       sample_data[i]=fake;
-       if ((i/100%2)==0) {
-        fake=0x55;
-       } else {
-           fake=0xaa;
-       }
-       //if (fake>225) {
-       //    fake=25;
-       // }
-    }
-  } else {
-    int fake=0x0;
-    for (int i=11;i<memLen;i+=1) {
-        //sprintf("%2X",&sample_data[i*2],(int)3.0*i/2048);
-       sample_data[i]=fake++;
-       if (fake>225) {
-           fake=0;
-        }
-    }
-
-  }
-#endif
-    SCPI_ResultArbitraryBlock(context,sample_data,memLen);
-
-   return SCPI_RES_OK;
+    capture_unlock();
+    return SCPI_RES_OK;
 }
 
 static scpi_result_t wav_yref(scpi_t * context) {
@@ -1041,7 +1060,7 @@ static scpi_result_t wav_stat(scpi_t * context) {
 
 static scpi_result_t query_wav_yinc(scpi_t * context) {
 
-    SCPI_ResultMnemonic(context, "0.001e+00");
+    SCPI_ResultFloat(context, ch1_scale_value / 25.0f);
 
     return SCPI_RES_OK;
 }
@@ -1160,7 +1179,9 @@ static scpi_result_t query_wav_yor(scpi_t * context) {
 
 static scpi_result_t query_wav_xor(scpi_t * context) {
 
-    SCPI_ResultMnemonic(context, "0");
+    // Time of the first point relative to the screen centre: 1400 points at
+    // 100 points/div span 14 divisions, so the first one is 7 divisions left.
+    SCPI_ResultFloat(context, get_xorigin());
 
     return SCPI_RES_OK;
 }
@@ -1191,11 +1212,18 @@ void set_mem_depth(int depth);
 static scpi_result_t set_acq_mem(scpi_t * context) {
 
 
-    if (SCPI_ParamInt32(context, &memLen, TRUE)) {
-        printf("NEW mem depth %d\r\n",(int) memLen);
-        set_mem_depth(memLen);
-        return SCPI_RES_OK;
-    }
+    // A number of samples, limited to what the chip has room for, or AUTO
+    const char *p;
+    size_t len;
+    if (!SCPI_ParamCharacters(context, &p, &len, TRUE)) return SCPI_RES_ERR;
+    char s[16] = "";
+    memcpy(s, p, len < sizeof(s) - 1 ? len : sizeof(s) - 1);
+    int n = atoi(s);
+    if (n <= 0) n = 1400;
+    if (n > NUM_SAMPLES) n = NUM_SAMPLES;
+    memLen = n;
+    printf("NEW mem depth %d\r\n",(int) memLen);
+    set_mem_depth(memLen);
 
     return SCPI_RES_OK;
 }
@@ -1253,7 +1281,7 @@ static scpi_result_t query_acq_mem(scpi_t * context) {
 //const char *list[]={"BYTE"};
 
 static scpi_result_t set_wav_form(scpi_t * context) {
-    char *result;
+    const char *result;
     size_t len;
     if (SCPI_ParamCharacters(context, &result, &len,TRUE)) {
         return SCPI_RES_OK;
@@ -1278,7 +1306,7 @@ start_sampling(true);
 
 // NORM, MAXimum,RAW (No  BYTE or WORD)??
 static scpi_result_t set_wav_mode(scpi_t * context) {
-    char *result;
+    const char *result;
     size_t len;
     if (SCPI_ParamCharacters(context, &result, &len,TRUE)) {
         return SCPI_RES_OK;
@@ -1304,7 +1332,8 @@ extern void setTimescale(float scale);
 
 // Time scale
 static scpi_result_t query_samplerate(scpi_t * context) {
-    SCPI_ResultMnemonic(context, "140000");
+    // 100 samples per division
+    SCPI_ResultFloat(context, 1e9f / (float)get_sample_period_ns());
 
     return SCPI_RES_OK;
 
@@ -1329,6 +1358,7 @@ static scpi_result_t set_time_scale(scpi_t * context) {
 
         printf("Time scale %.6f", time_scale_value);
         setTimescale(time_scale_value);
+        display_set_timescale(time_scale_value);
 
         return SCPI_RES_OK;
     }
@@ -1389,14 +1419,12 @@ its highest bit to the lowest bit respectively corresponds to the
 // :WAV:SOUR CHAN1
 // :WAV:SOUR LA
 static scpi_result_t set_wav_source(scpi_t * context) {
-    char *result;
+    const char *result;
     size_t len;
     if (SCPI_ParamCharacters(context, &result, &len,TRUE)) {
-        if (strncmp(result,"LA",2)==0) {
-            readDigital=true;
-        } else {
-            readDigital=false;
-        }
+        readDigital = strncmp(result,"LA",2)==0;
+        readDigitalFull = strncmp(result,"DIG",3)==0;
+        readChannel = (len >= 5 && result[len-1] == '2') ? 1 : 0;
 
         return SCPI_RES_OK;
     }
@@ -1432,7 +1460,7 @@ static scpi_result_t query_trig_holdoff(scpi_t * context) {
 
 
 static scpi_result_t set_trig_edge_level(scpi_t * context) {
-   char *result;
+   const char *result;
     size_t len;
     printf("TRIG ");
  
@@ -1445,30 +1473,10 @@ static scpi_result_t set_trig_edge_level(scpi_t * context) {
 
  
 
-static scpi_result_t set_trig_edge_source(scpi_t * context) {
-   char *result;
-    size_t len;
-    printf("TRIG ");
- 
-    if (SCPI_ParamCharacters(context, &result, &len,TRUE)) {
-        if (strncmp(result,"D0",2)==0) 
-        {
-            printf("D0\n");
-            trig_pin=0;
-        } else {
-            trig_pin=atoi(&result[1]);
-            printf("other %d\n",trig_pin);
-        }
-
-        return SCPI_RES_OK;
-    }
-
-    return SCPI_RES_OK;
-}
 
 
 static scpi_result_t set_wav_points(scpi_t * context) {
-    char *result;
+    const char *result;
     size_t len;
     int32_t num_points=0;
     if (SCPI_ParamCharacters(context, &result, &len,TRUE)) {
@@ -1486,7 +1494,7 @@ static scpi_result_t set_wav_points(scpi_t * context) {
 
 // ON or OFF
 static scpi_result_t chan_la_disp0(scpi_t * context) {
-    char *result;
+    const char *result;
     size_t len;
     if (SCPI_ParamCharacters(context, &result, &len,TRUE)) {
         return SCPI_RES_OK;
@@ -1496,7 +1504,287 @@ static scpi_result_t chan_la_disp0(scpi_t * context) {
 }
 
 
+
+// ---------------------------------------------------------------------------
+// Channels, trigger, timebase offset and counter (state lives in analog.c)
+// ---------------------------------------------------------------------------
+static int chan_index(scpi_t * context) {        // :CHANnel<n> -> 0-based, -1 if not 1/2
+    int32_t n[1] = { 1 };
+    SCPI_CommandNumbers(context, n, 1, 1);
+    return (n[0] == 1 || n[0] == 2) ? n[0] - 1 : -1;
+}
+
+typedef struct { char coup[4]; char bwl[5]; char unit[8]; float probe; bool vern; } chan_misc_t;
+static chan_misc_t chan_misc[2] = { { "DC", "OFF", "VOLT", 1, false }, { "DC", "OFF", "VOLT", 1, false } };
+
+static bool param_word(scpi_t * context, char *out, size_t sz) {
+    const char *p; size_t len;
+    if (!SCPI_ParamCharacters(context, &p, &len, TRUE)) return false;
+    if (len >= sz) len = sz - 1;
+    for (size_t i = 0; i < len; i++) out[i] = toupper((unsigned char)p[i]);
+    out[len] = 0;
+    return true;
+}
+
+static scpi_result_t chan_dispQ(scpi_t * context) {
+    int ch = chan_index(context);
+    SCPI_ResultInt32(context, ch >= 0 && chan_get_display(ch));
+    return SCPI_RES_OK;
+}
+static scpi_result_t chan_disp(scpi_t * context) {
+    scpi_bool_t on; int ch = chan_index(context);
+    if (!SCPI_ParamBool(context, &on, TRUE)) return SCPI_RES_ERR;
+    if (ch >= 0) chan_set_display(ch, on);
+    return SCPI_RES_OK;
+}
+static scpi_result_t chan_offsQ(scpi_t * context) {
+    int ch = chan_index(context);
+    SCPI_ResultFloat(context, ch == 1 ? ch2_offset_value : ch1_offset_value);
+    return SCPI_RES_OK;
+}
+static scpi_result_t chan_offs(scpi_t * context) {
+    float v; int ch = chan_index(context);
+    if (!SCPI_ParamFloat(context, &v, TRUE)) return SCPI_RES_ERR;
+    if (ch == 0) ch1_offset_value = v; else if (ch == 1) ch2_offset_value = v;
+    return SCPI_RES_OK;
+}
+static scpi_result_t chan_scalQ(scpi_t * context) {
+    int ch = chan_index(context);
+    SCPI_ResultFloat(context, ch == 1 ? ch2_scale_value : ch1_scale_value);
+    return SCPI_RES_OK;
+}
+static scpi_result_t chan_scal(scpi_t * context) {
+    float v; int ch = chan_index(context);
+    if (!SCPI_ParamFloat(context, &v, TRUE)) return SCPI_RES_ERR;
+    if (v < 0.001f) v = 0.001f;
+    if (ch == 0) ch1_scale_value = v; else if (ch == 1) ch2_scale_value = v;
+    return SCPI_RES_OK;
+}
+static scpi_result_t chan_invQ(scpi_t * context) {
+    int ch = chan_index(context);
+    SCPI_ResultInt32(context, ch >= 0 && chan_get_invert(ch));
+    return SCPI_RES_OK;
+}
+static scpi_result_t chan_inv(scpi_t * context) {
+    scpi_bool_t on; int ch = chan_index(context);
+    if (!SCPI_ParamBool(context, &on, TRUE)) return SCPI_RES_ERR;
+    if (ch >= 0) chan_set_invert(ch, on);
+    return SCPI_RES_OK;
+}
+// Settings the hardware cannot change: stored so queries echo them back
+static scpi_result_t chan_coupQ(scpi_t * context) {
+    int ch = chan_index(context); SCPI_ResultMnemonic(context, chan_misc[ch < 0 ? 0 : ch].coup); return SCPI_RES_OK;
+}
+static scpi_result_t chan_coup(scpi_t * context) {
+    int ch = chan_index(context); char w[8];
+    if (!param_word(context, w, sizeof w)) return SCPI_RES_ERR;
+    if (ch >= 0) snprintf(chan_misc[ch].coup, sizeof chan_misc[ch].coup, "%s", w);
+    return SCPI_RES_OK;
+}
+static scpi_result_t chan_bwlQ(scpi_t * context) {
+    int ch = chan_index(context); SCPI_ResultMnemonic(context, chan_misc[ch < 0 ? 0 : ch].bwl); return SCPI_RES_OK;
+}
+static scpi_result_t chan_bwl(scpi_t * context) {
+    int ch = chan_index(context); char w[8];
+    if (!param_word(context, w, sizeof w)) return SCPI_RES_ERR;
+    if (ch >= 0) snprintf(chan_misc[ch].bwl, sizeof chan_misc[ch].bwl, "%s", w);
+    return SCPI_RES_OK;
+}
+static scpi_result_t chan_unitQ(scpi_t * context) {
+    int ch = chan_index(context); SCPI_ResultMnemonic(context, chan_misc[ch < 0 ? 0 : ch].unit); return SCPI_RES_OK;
+}
+static scpi_result_t chan_unit(scpi_t * context) {
+    int ch = chan_index(context); char w[8];
+    if (!param_word(context, w, sizeof w)) return SCPI_RES_ERR;
+    if (ch >= 0) snprintf(chan_misc[ch].unit, sizeof chan_misc[ch].unit, "%s", w);
+    return SCPI_RES_OK;
+}
+static scpi_result_t chan_probQ(scpi_t * context) {
+    int ch = chan_index(context); SCPI_ResultFloat(context, chan_misc[ch < 0 ? 0 : ch].probe); return SCPI_RES_OK;
+}
+static scpi_result_t chan_prob(scpi_t * context) {
+    float v; int ch = chan_index(context);
+    if (!SCPI_ParamFloat(context, &v, TRUE)) return SCPI_RES_ERR;
+    if (ch >= 0) chan_misc[ch].probe = v;
+    return SCPI_RES_OK;
+}
+static scpi_result_t chan_vernQ(scpi_t * context) {
+    int ch = chan_index(context); SCPI_ResultInt32(context, chan_misc[ch < 0 ? 0 : ch].vern); return SCPI_RES_OK;
+}
+static scpi_result_t chan_vern(scpi_t * context) {
+    scpi_bool_t on; int ch = chan_index(context);
+    if (!SCPI_ParamBool(context, &on, TRUE)) return SCPI_RES_ERR;
+    if (ch >= 0) chan_misc[ch].vern = on;
+    return SCPI_RES_OK;
+}
+
+// Source names: CHAN1, CHAN2, D0..D15
+static int parse_source(const char *w) {
+    if (!strncmp(w, "CHAN", 4)) {
+        int n = atoi(w + (strncmp(w, "CHANNEL", 7) ? 4 : 7));
+        return n == 2 ? TRIG_SRC_CH2 : n == 1 ? TRIG_SRC_CH1 : -1;
+    }
+    if (w[0] == 'D' && w[1] >= '0' && w[1] <= '9') {
+        int n = atoi(w + 1);
+        return n >= 0 && n <= 15 ? TRIG_SRC_D0 + n : -1;
+    }
+    return -1;
+}
+static void source_name(int src, char *out, size_t sz) {
+    if (src <= TRIG_SRC_CH2) snprintf(out, sz, "CHAN%d", src + 1);
+    else snprintf(out, sz, "D%d", src - TRIG_SRC_D0);
+}
+
+static scpi_result_t trig_srcQ(scpi_t * context) {
+    char n[8]; source_name(trig_get_source(), n, sizeof n);
+    SCPI_ResultMnemonic(context, n);
+    return SCPI_RES_OK;
+}
+static scpi_result_t trig_src(scpi_t * context) {
+    char w[12];
+    if (!param_word(context, w, sizeof w)) return SCPI_RES_ERR;
+    int src = parse_source(w);
+    if (src < 0) { SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE); return SCPI_RES_ERR; }
+    trig_set_source(src);
+    return SCPI_RES_OK;
+}
+static scpi_result_t trig_slopQ(scpi_t * context) {
+    TrigType_t s = trig_get_slope();
+    SCPI_ResultMnemonic(context, s == Neg ? "NEG" : s == RiseFall ? "RFAL" : "POS");
+    return SCPI_RES_OK;
+}
+static scpi_result_t trig_slop(scpi_t * context) {
+    char w[12];
+    if (!param_word(context, w, sizeof w)) return SCPI_RES_ERR;
+    if (!strncmp(w, "NEG", 3)) trig_set_slope(Neg);
+    else if (!strncmp(w, "RFAL", 4)) trig_set_slope(RiseFall);
+    else if (!strncmp(w, "POS", 3)) trig_set_slope(Pos);
+    else { SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE); return SCPI_RES_ERR; }
+    return SCPI_RES_OK;
+}
+static scpi_result_t trig_levQ(scpi_t * context) {
+    SCPI_ResultFloat(context, trig_get_level());
+    return SCPI_RES_OK;
+}
+static scpi_result_t trig_lev(scpi_t * context) {
+    float v;
+    if (!SCPI_ParamFloat(context, &v, TRUE)) return SCPI_RES_ERR;
+    trig_set_level(v);
+    return SCPI_RES_OK;
+}
+static scpi_result_t trig_sweQ(scpi_t * context) {
+    sweep_t s = trig_get_sweep();
+    SCPI_ResultMnemonic(context, s == SWEEP_NORMAL ? "NORM" : s == SWEEP_SINGLE ? "SING" : "AUTO");
+    return SCPI_RES_OK;
+}
+static scpi_result_t trig_swe_set(scpi_t * context) {
+    char w[12];
+    if (!param_word(context, w, sizeof w)) return SCPI_RES_ERR;
+    if (!strncmp(w, "NORM", 4)) trig_set_sweep(SWEEP_NORMAL);
+    else if (!strncmp(w, "SING", 4)) trig_set_sweep(SWEEP_SINGLE);
+    else if (!strncmp(w, "AUTO", 4)) trig_set_sweep(SWEEP_AUTO);
+    else { SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE); return SCPI_RES_ERR; }
+    return SCPI_RES_OK;
+}
+static char trig_coup_val[8] = "DC";
+static float trig_hold_val = 1e-7f;
+static scpi_result_t trig_coupQ(scpi_t * context) { SCPI_ResultMnemonic(context, trig_coup_val); return SCPI_RES_OK; }
+static scpi_result_t trig_coup(scpi_t * context) {
+    return param_word(context, trig_coup_val, sizeof trig_coup_val) ? SCPI_RES_OK : SCPI_RES_ERR;
+}
+static scpi_result_t trig_holdQ(scpi_t * context) { SCPI_ResultFloat(context, trig_hold_val); return SCPI_RES_OK; }
+static scpi_result_t trig_hold(scpi_t * context) {
+    return SCPI_ParamFloat(context, &trig_hold_val, TRUE) ? SCPI_RES_OK : SCPI_RES_ERR;
+}
+static scpi_result_t trig_tfor(scpi_t * context) { trig_force(); return SCPI_RES_OK; }
+static scpi_result_t trig_tlha(scpi_t * context) { trig_level_50(); return SCPI_RES_OK; }
+
+static scpi_result_t tim_offsQ(scpi_t * context) {
+    SCPI_ResultFloat(context, get_time_offset());
+    return SCPI_RES_OK;
+}
+static scpi_result_t tim_offs(scpi_t * context) {
+    float v;
+    if (!SCPI_ParamFloat(context, &v, TRUE)) return SCPI_RES_ERR;
+    set_time_offset(v);
+    return SCPI_RES_OK;
+}
+
+// Frequency counter: :MEASure:COUNter:SOURce OFF|CHAN1|CHAN2|D0..D15, :VALue?
+static int counter_src = -1;
+static scpi_result_t meas_coun_srcQ(scpi_t * context) {
+    char n[8] = "OFF";
+    if (counter_src >= 0) source_name(counter_src, n, sizeof n);
+    SCPI_ResultMnemonic(context, n);
+    return SCPI_RES_OK;
+}
+static scpi_result_t meas_coun_src(scpi_t * context) {
+    char w[12];
+    if (!param_word(context, w, sizeof w)) return SCPI_RES_ERR;
+    counter_src = parse_source(w);          // OFF and unknown names -> off
+    return SCPI_RES_OK;
+}
+static scpi_result_t meas_coun_valQ(scpi_t * context) {
+    SCPI_ResultFloat(context, counter_src >= 0 ? measure_frequency(counter_src) : 0.0f);
+    return SCPI_RES_OK;
+}
+
+// Display settings that only matter on a real screen: accept and ignore
+static scpi_result_t accept_param(scpi_t * context) {
+    const char *p; size_t len;
+    SCPI_ParamCharacters(context, &p, &len, FALSE);
+    return SCPI_RES_OK;
+}
+
 const scpi_command_t scpi_commands[] = {
+
+    // Channels, trigger, timebase offset, counter
+    {.pattern = ":CHANnel#:DISPlay", .callback = chan_disp,},
+    {.pattern = ":CHANnel#:DISPlay?", .callback = chan_dispQ,},
+    {.pattern = ":CHANnel#:OFFSet", .callback = chan_offs,},
+    {.pattern = ":CHANnel#:OFFSet?", .callback = chan_offsQ,},
+    {.pattern = ":CHANnel#:SCALe", .callback = chan_scal,},
+    {.pattern = ":CHANnel#:SCALe?", .callback = chan_scalQ,},
+    {.pattern = ":CHANnel#:INVert", .callback = chan_inv,},
+    {.pattern = ":CHANnel#:INVert?", .callback = chan_invQ,},
+    {.pattern = ":CHANnel#:COUPling", .callback = chan_coup,},
+    {.pattern = ":CHANnel#:COUPling?", .callback = chan_coupQ,},
+    {.pattern = ":CHANnel#:BWLimit", .callback = chan_bwl,},
+    {.pattern = ":CHANnel#:BWLimit?", .callback = chan_bwlQ,},
+    {.pattern = ":CHANnel#:UNITs", .callback = chan_unit,},
+    {.pattern = ":CHANnel#:UNITs?", .callback = chan_unitQ,},
+    {.pattern = ":CHANnel#:PROBe", .callback = chan_prob,},
+    {.pattern = ":CHANnel#:PROBe?", .callback = chan_probQ,},
+    {.pattern = ":CHANnel#:VERNier", .callback = chan_vern,},
+    {.pattern = ":CHANnel#:VERNier?", .callback = chan_vernQ,},
+    {.pattern = ":TRIGger:EDGe:SOURce", .callback = trig_src,},
+    {.pattern = ":TRIGger:EDGe:SOURce?", .callback = trig_srcQ,},
+    {.pattern = ":TRIGger:EDGe:SLOPe", .callback = trig_slop,},
+    {.pattern = ":TRIGger:EDGe:SLOPe?", .callback = trig_slopQ,},
+    {.pattern = ":TRIGger:EDGe:LEVel", .callback = trig_lev,},
+    {.pattern = ":TRIGger:EDGe:LEVel?", .callback = trig_levQ,},
+    {.pattern = ":TRIGger:SWEep", .callback = trig_swe_set,},
+    {.pattern = ":TRIGger:SWEep?", .callback = trig_sweQ,},
+    {.pattern = ":TRIGger:COUPling", .callback = trig_coup,},
+    {.pattern = ":TRIGger:COUPling?", .callback = trig_coupQ,},
+    {.pattern = ":TRIGger:HOLDoff", .callback = trig_hold,},
+    {.pattern = ":TRIGger:HOLDoff?", .callback = trig_holdQ,},
+    {.pattern = ":TFORce", .callback = trig_tfor,},
+    {.pattern = ":TLHAlf", .callback = trig_tlha,},
+    {.pattern = ":TIMebase[:MAIN]:OFFSet", .callback = tim_offs,},
+    {.pattern = ":TIMebase[:MAIN]:OFFSet?", .callback = tim_offsQ,},
+    {.pattern = ":MEASure:COUNter:SOURce", .callback = meas_coun_src,},
+    {.pattern = ":MEASure:COUNter:SOURce?", .callback = meas_coun_srcQ,},
+    {.pattern = ":MEASure:COUNter:VALue?", .callback = meas_coun_valQ,},
+    {.pattern = ":DISPlay:GRID", .callback = accept_param,},
+    {.pattern = ":DISPlay:GRID?", .callback = query_disp_grid,},
+    {.pattern = ":DISPlay:TYPE", .callback = accept_param,},
+    {.pattern = ":DISPlay:TYPE?", .callback = query_disp_type,},
+    {.pattern = ":DISPlay:GRADing:TIME", .callback = accept_param,},
+    {.pattern = ":DISPlay:GRADing:TIME?", .callback = query_disp_grad_time,},
+    {.pattern = ":DISPlay:CLEar", .callback = accept_param,},
+    {.pattern = ":CLEar", .callback = accept_param,},
+    {.pattern = ":MATH:DISPlay", .callback = accept_param,},
     /* IEEE Mandated Commands (SCPI std V1999.0 4.1.1) */
     { .pattern = "*CLS", .callback = SCPI_CoreCls,},
     { .pattern = "*ESE", .callback = SCPI_CoreEse,},
@@ -1517,28 +1805,9 @@ const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:ERRor:COUNt?", .callback = SCPI_SystemErrorCountQ,},
     {.pattern = "SYSTem:VERSion?", .callback = SCPI_SystemVersionQ,},
 
-    {.pattern = ":DISP:GRID?", .callback = query_disp_grid,},
-    {.pattern = ":DISP:GRAD:TIME?", .callback = query_disp_grad_time,},
-
-    {.pattern = ":DISP:TYPE?", .callback = query_disp_type,},
 
 
-    { .pattern = "CHAN1:DISP?", .callback = chan_disp_on,},
-    { .pattern = "CHAN2:DISP?", .callback = chan_disp_off,},
-    { .pattern = "CHAN3:DISP?", .callback = chan_disp_off,},
-    { .pattern = "CHAN4:DISP?", .callback = chan_disp_off,},
-    { .pattern = "CHAN5:DISP?", .callback = chan_disp_off,},
-    { .pattern = "CHAN6:DISP?", .callback = chan_disp_off,},
-    { .pattern = "CHAN7:DISP?", .callback = chan_disp_off,},
-    { .pattern = "CHAN8:DISP?", .callback = chan_disp_off,},
-    { .pattern = "CHAN9:DISP?", .callback = chan_disp_off,},
-    { .pattern = "CHAN10:DISP?", .callback = chan_disp_off,},
-    { .pattern = "CHAN11:DISP?", .callback = chan_disp_off,},
-    { .pattern = "CHAN12:DISP?", .callback = chan_disp_off,},
-    { .pattern = "CHAN13:DISP?", .callback = chan_disp_off,},
-    { .pattern = "CHAN14:DISP?", .callback = chan_disp_off,},
-    { .pattern = "CHAN15:DISP?", .callback = chan_disp_off,},
-    { .pattern = "CHAN16:DISP?", .callback = chan_disp_off,},
+
 
     { .pattern = "LA:DISP?", .callback = chan_disp_on,},
     { .pattern = "DIG0:TURN?", .callback = chan_disp_on,},
@@ -1560,34 +1829,21 @@ const scpi_command_t scpi_commands[] = {
     { .pattern = "DIG16:TURN?", .callback = chan_disp_off,},
 
     { .pattern = ":TIM:SCAL?", .callback = time_scale,},
-    { .pattern = ":CHAN1:PROB?", .callback = chan1_probe,},
-    { .pattern = ":CHAN2:PROB?", .callback = chan1_probe,},
-    { .pattern = ":CHAN1:SCAL", .callback = set_chan1_scal,},
-    { .pattern = ":CHAN2:SCAL", .callback = set_chan2_scal,},
-
-
-    { .pattern = ":CHAN1:SCAL?", .callback = chan1_scal,},
-    { .pattern = ":CHAN2:SCAL?", .callback = chan2_scal,},
-
-    { .pattern = "CHAN1:OFFS?", .callback = chan1_offset,},
-    { .pattern = "CHAN2:OFFS?", .callback = chan1_offset,},
-
-    { .pattern = "CHAN1:COUP?", .callback = chan1_coup,},
-    { .pattern = "CHAN2:COUP?", .callback = chan1_coup,},
-
-    { .pattern = "TRIG:EDG:LEV?", .callback = query_trig_edge_level,},
-    { .pattern = "TRIG:EDG:LEV", .callback = set_trig_edge_level,},
-
-    { .pattern = ":TRIG:HOLD?", .callback = query_trig_holdoff,},
 
 
 
-    { .pattern = "TRIG:EDGE:SOUR?", .callback = trig_edge_source,},
-    { .pattern = "TIM:OFFS?", .callback = tim_offset,},
-    { .pattern = "TRIG:EDGE:SLOP?", .callback = trig_edge_slope,},
-    { .pattern = "TRIG:EDGE:LEV?", .callback = trig_edge_level,},
+
+
+
+
+
+
 
     { .pattern = ":LA:STAT?", .callback = la_stat_query,},
+    { .pattern = ":LA:PINS?", .callback = la_pins_query,},
+    { .pattern = ":SYSTem:PINS?", .callback = sys_pins_query,},
+    { .pattern = ":TEST:OUTPut", .callback = set_test_output,},
+    { .pattern = ":TEST:OUTPut?", .callback = query_test_output,},
 
     { .pattern = ":TIM:SCAL", .callback = set_time_scale,},
 
@@ -1649,7 +1905,6 @@ const scpi_command_t scpi_commands[] = {
 
     { .pattern = ":SING", .callback = set_single_acq,},
 
-    { .pattern = "TRIG:EDGE:SOUR", .callback = set_trig_edge_source,},
     // NORM
     { .pattern = "WAV:SOUR", .callback = set_wav_source,},
     { .pattern = ":WAV:RES", .callback = wav_read_reset,},
@@ -1663,18 +1918,10 @@ const scpi_command_t scpi_commands[] = {
     { .pattern = ":WAV:XOR?", .callback = query_wav_xor,},
 
 
-    { .pattern = ":CHAN1:BWL?", .callback = query_bwl,},
-    { .pattern = ":CHAN2:BWL?", .callback = query_bwl,},
     
 
-    { .pattern = ":CHAN1:INV?", .callback = query_inv,},
-    { .pattern = ":CHAN2:INV?", .callback = query_inv,},
 
-    { .pattern = ":CHAN1:UNIT?", .callback = query_unit,},
-    { .pattern = ":CHAN2:UNIT?", .callback = query_unit,},
 
-    { .pattern = ":CHAN1:VERN?", .callback = query_vern,},
-    { .pattern = ":CHAN2:VERN?", .callback = query_vern,},
     
 
     { .pattern = ":TIM:DEL:ENAB?", .callback = query_timebase_delay,},
@@ -1688,24 +1935,17 @@ const scpi_command_t scpi_commands[] = {
     { .pattern = "STOP", .callback = stop_acquisition,},
     { .pattern = "TRIG:STAT?", .callback = trig_status,},
 
-    { .pattern = "TRIG:COUP?", .callback = query_trig_coup,},
 
-    { .pattern = "TRIG:SWE?", .callback = query_trig_sweep,},
-    { .pattern = "TRIG:SWE", .callback =  trig_swe,},
 
     { .pattern = "TRIG:MODE?", .callback = query_trig_mode,},
     { .pattern = "TRIG:SLOP?", .callback = query_trig_slope,},
 
-    { .pattern = "TRIG:EDG:SLOP?", .callback = query_trig_edg_slope,},
-    { .pattern = "TRIG:EDG:SLOP", .callback = set_trig_edg_slope,},
-
-
-    { .pattern = "TRIG:EDG:SOUR?", .callback = query_trig_edg_source,},
 
 
 
 
-    { .pattern = "TRIG:EDG:SOUR", .callback = trig_edg_source,},
+
+
     
 
 //sr: [00:53.341407] scpi_tcp: Successfully sent SCPI command: ':RUN'.
@@ -1721,6 +1961,16 @@ const scpi_command_t scpi_commands[] = {
 //sr: [00:53.435286] scpi_tcp: Successfully sent SCPI command: ':TRIG:STAT?'.
 
     {.pattern = "WAV:DATA?", .callback = wav_data,},  // CHAN1
+    {.pattern = ":SOURce#:FUNCtion[:SHAPe]", .callback = gen_func,},
+    {.pattern = ":SOURce#:FUNCtion[:SHAPe]?", .callback = gen_funcQ,},
+    {.pattern = ":SOURce#:FREQuency[:FIXed]", .callback = gen_freq,},
+    {.pattern = ":SOURce#:FREQuency[:FIXed]?", .callback = gen_freqQ,},
+    {.pattern = ":SOURce#:VOLTage[:LEVel][:IMMediate][:AMPLitude]", .callback = gen_ampl,},
+    {.pattern = ":SOURce#:VOLTage[:LEVel][:IMMediate][:AMPLitude]?", .callback = gen_amplQ,},
+    {.pattern = ":SOURce#:VOLTage[:LEVel][:IMMediate]:OFFSet", .callback = gen_offs,},
+    {.pattern = ":SOURce#:VOLTage[:LEVel][:IMMediate]:OFFSet?", .callback = gen_offsQ,},
+    {.pattern = ":SOURce#:OUTPut[#][:STATe]", .callback = gen_outp,},
+    {.pattern = ":SOURce#:OUTPut[#][:STATe]?", .callback = gen_outpQ,},
 
 
 // Not used!
@@ -1781,7 +2031,6 @@ const scpi_command_t scpi_commands[] = {
     {.pattern = "MEASure:FRESistance?", .callback = SCPI_StubQ,},
     {.pattern = "MEASure:FREQuency?", .callback = SCPI_StubQ,},
     {.pattern = "MEASure:PERiod?", .callback = SCPI_StubQ,},
-    {.pattern = "MEASure:COUNt:SOURce?", .callback = measure_count_source,},
 
     {.pattern = "SYSTem:COMMunication:TCPIP:CONTROL?", .callback = SCPI_SystemCommTcpipControlQ,},
 

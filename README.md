@@ -9,7 +9,186 @@ For digital input, an Open bench logic sniffer is emulated. (ols)
 A Rigol DS scope (rigol-ds) is emulated in order to allow sampling of analouge input.
 Use pulseview to get the graphical input.
 
+![UART decoded from CH1 in DSRemote](dsremote_uart.png)
+
+*A classic ESP32 connected to [DSRemote](#dsremote) over Wi-Fi. The UART test output
+(GPIO4, 2400 baud) is wired to analog input CH1 (GPIO36). sigrok's UART decoder, running
+on the PC, reads "sum", the start of the test text "sump UUU". Below it are the logic
+inputs with their ESP32 pin names.*
+
+# Supported chips
+
+One source tree builds for all three chips; `main/app-config.h` picks the pins
+and features with `#if CONFIG_IDF_TARGET_...`. They need ESP-IDF 6.
+
+| | Classic ESP32 | ESP32-S3 | ESP32-S31 (Mosaico) |
+|---|---|---|---|
+| Analog CH1 / CH2 | GPIO36 / GPIO39, 0-3.1 V | GPIO1 / GPIO2, 0-3.1 V | GPIO46 / GPIO47, 0-2 V |
+| Logic inputs | 13 (Dn = GPIO 13+n; no D7, D11, D15) | 16 | 16 |
+| UART test output | GPIO4 | GPIO40 | GPIO48 (left header pin 4) |
+| PWM test output | GPIO32 | GPIO41 | GPIO54 (right header pin 5) |
+| Capture buffer | 10240 samples | 14000 samples | 20000 samples |
+| Signal generator | GPIO25 / GPIO26 (instead of D12 / D13) | no (no DAC) | GPIO4 / GPIO5 |
+| Screen | no | no | yes |
+
+The non-standard query `:LA:PINS?` returns the pin names of D0-D15, separated by
+commas (`-` = no pin). DSRemote uses it for ESP32 -> "Show ESP32 pin names".
+`:SYSTem:PINS?` returns the other pins, e.g. `CH1=GPIO36,CH2=GPIO39,MDEP=10240,GEN1=GPIO25,...`;
+MDEP is the largest memory depth (`:ACQ:MDEP <samples>|AUTO`, AUTO = 1400).
+
+With CH1 and CH2 both off and a digital trigger source, the ESP32 and S3 sample the
+logic inputs in a tight loop (`capture_fast()` in `main/analog.c`), up to about
+4 MS/s. With an analog channel on, every sample waits for the ADC.
+
+A generator pin is only driven while its output is on (`:SOURce1:OUTPut ON`).
+`:TEST:OUTPut OFF` switches the UART and PWM test signals off and lets their pins float.
+
+# Wi-Fi setup
+
+If the network cannot be reached, the firmware lists the networks it finds on
+the serial console (115200 baud, e.g. `idf.py monitor`). Type the number of
+yours and then its password; `m` lets you type the name of a hidden network and
+`r` scans again. The choice is saved in
+flash once it has connected, and used at every start after that. If nobody
+answers for 30 s, the known network is tried again. The menuconfig values are
+only used until something has been saved. The password is stored unencrypted;
+`idf.py erase-flash` removes it.
+
+# Testing the logic inputs and the protocol decoder
+
+The UART test output sends "sump UUU" at 2400 baud, 8N1, about 14 times a
+second. Connect it with a jumper to any logic input, one after the other, and in
+DSRemote use 5 ms/div with the UART decoder on that channel (2400 baud): it shows
+`73 75 6D 70 20 55 55 55` (or "sump UUU" with the data format ascii). It can also be
+connected to CH1 or CH2, as in the picture at the top. Never connect the two test outputs to each other. In
+the emulator they are already wired: ESP32 and S3 UART to D4 and PWM to D2, S31 UART
+to D15 and PWM to D14.
+
+# Classic ESP32
+
+```
+. ~/esp/esp-idf/export.sh
+idf.py -B build-esp32 -DIDF_TARGET=esp32 -DSDKCONFIG=build-esp32/sdkconfig menuconfig   # optional: default Wi-Fi
+idf.py -B build-esp32 -DSDKCONFIG=build-esp32/sdkconfig -p /dev/ttyUSB0 flash monitor
+```
+
+The IP address to give DSRemote is printed in the monitor (`got ip: ...`).
+
+# ESP32-S3
+
+Pins chosen for an ESP32-S3-DevKitC-1; change them in `main/app-config.h`.
+
+| D0-D7 | D8-D15 |
+|---|---|
+| GPIO4, 5, 6, 7, 15, 16, 17, 18 | GPIO8, 9, 10, 11, 12, 13, 14, 21 |
+
+```
+. ~/esp/esp-idf/export.sh
+idf.py -B build-s3 -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-s3/sdkconfig build
+idf.py -B build-s3 -DSDKCONFIG=build-s3/sdkconfig -p /dev/ttyUSB0 flash monitor
+```
+
+# ESP32-S31 (Mosaico board)
+
+The project builds for the ESP32-S31 with ESP-IDF master (6.x). The board
+emulates a Rigol MSO2302A: 2 analog channels, 16 logic inputs and a
+2-channel signal generator on the DAC pins. A 480x480 CO5300 display shows
+connection instructions, the pin map and a live waveform view.
+
+```
+. ~/esp/esp-idf/export.sh
+idf.py -B build-s31 -DIDF_TARGET=esp32s31 -DSDKCONFIG=build-s31/sdkconfig menuconfig   # optional: default Wi-Fi
+idf.py -B build-s31 -DSDKCONFIG=build-s31/sdkconfig build flash monitor
+```
+
+Pins are set in `main/app-config.h` (L = left header H0, R = right header H1, 3.3 V logic):
+
+| Function | Header pins (GPIO) |
+|---|---|
+| CH1 / CH2 analog | R2 (IO46) / R4 (IO47), 0-2 V (the ADC clips above 2 V) |
+| D0-D7 | L5-L11, L3 (IO18,13,17,12,16,14,15,19) |
+| D8-D15 | R6,R8,R10,R11,R7,R9,L1,L2 (IO11,10,39,38,37,40,55,53) |
+| Generator out 1 / 2 (DAC) | L12 (IO4) / R12 (IO5) |
+| Test outputs | L4 (IO48) = 2400 baud UART "sump UUU", R5 (IO54) = 100 Hz PWM |
+
+Non-standard SCPI extensions (used by the DSRemote fork):
+
+* `:WAV:SOUR DIG` + `:WAV:DATA?` returns all 16 logic channels as
+  little-endian 16-bit words. `:WAV:SOUR LA` still returns 8 bits per sample
+  for sigrok compatibility.
+* `:SOURce<n>:FUNCtion SIN|SQU|RAMP|DC`, `:SOURce<n>:FREQuency`,
+  `:SOURce<n>:VOLTage`, `:SOURce<n>:VOLTage:OFFSet` and
+  `:SOURce<n>:OUTPut ON|OFF` follow the Rigol -S models
+  (DS1000Z-S, MSO1000Z-S, DS2000A-S). Output range is 0-3.3 V.
+
+Trigger and channel commands work like on the scope: `:TRIGger:EDGe:SOURce
+CHAN1|CHAN2|D0..D15`, `:TRIGger:EDGe:SLOPe POS|NEG|RFAL`, `:TRIGger:EDGe:LEVel`,
+`:TRIGger:SWEep AUTO|NORM|SING`, `:TFORce`, `:TLHAlf`, `:TIMebase:OFFSet`,
+`:CHANnel<n>:DISPlay|OFFSet|SCALe|INVert`, and the frequency counter
+`:MEASure:COUNter:SOURce` / `:MEASure:COUNter:VALue?`. Half the frame is
+pre-trigger (shifted by the timebase offset). Turning a channel off saves its
+ADC reads, which raises the real sample rate of the other one.
+
+Sampling is done in software: the log prints the requested and achieved
+sample rate after each timebase change. The ADC limits it to tens of kS/s;
+the S31 ADC DMA mode tops out at 83.3 kS/s for all channels together.
+
+## Emulator
+
+With esp-emu on PATH:
+
+```
+cd emulator
+./run.sh          # boots build-s31/merged.bin, forwards SCPI to 127.0.0.1:5555
+CHIP=esp32 ./run.sh   # the same for the classic ESP32 (build-esp32)
+CHIP=esp32s3 ./run.sh # the same for the ESP32-S3 (build-s3)
+./wiggle.py       # turns the knobs on CH1/CH2
+./screen.py s.png # saves the display (stop wiggle.py first: one control client at a time)
+```
+
+The emulator does not model the DAC, so generator output cannot be checked there.
+
+## DSRemote
+
+Use the fork at https://github.com/Ebiroll/DSRemote. Decoding and FFT are done
+on the PC, not on the ESP32. The fork adds an ESP32 menu:
+
+![The ESP32 menu in DSRemote](dsremote_menu.png)
+
+| Menu item | What it does |
+|---|---|
+| Show logic analyzer D0-D15 | Shows the logic inputs below the analog channels |
+| Show ESP32 pin names | Labels them with the pins, e.g. GPIO13 instead of D0 |
+| Logic channels & protocol decoder | Chooses the visible inputs and a sigrok decoder (UART, I2C, SPI, CAN, ...) |
+| Export decoder annotations | Saves the decoded data as text, one annotation per line |
+| Signal generator | Sine, square, ramp or DC on the DAC pins (ESP32 and S31), can turn the test signals off |
+
+To decode a signal:
+
+1. Open "Logic channels & protocol decoder", or Math -> Decode, and pick a decoder.
+2. Choose its inputs: D0-D15, or CH1 and CH2. These two are turned into logic levels
+   with a threshold, by default halfway between the lowest and highest sample.
+3. Set the options, such as the baud rate. A yellow line on the screen tells when the
+   baud rate does not fit the signal or when there are too few samples per bit.
+4. Press Stop when a decoder uses several lines and one of them is CH1 or CH2: while
+   running, the lines can come from different captures.
+
+Digital inputs can be the trigger source too (Trigger menu -> Source). Drag with the
+middle mouse button to pan, and use the scroll wheel over the waveform to change the
+time scale.
+
+```
+export PKG_CONFIG_PATH=<libsigrokdecode prefix>/lib/pkgconfig   # optional, enables decoders
+qmake6 && make -j
+SIGROKDECODE_DIR=<prefix>/share/libsigrokdecode/decoders ./dsremote
+```
+
+Settings -> LAN -> the IP shown on the display (127.0.0.1 with the emulator).
+
 # Quickstart
+
+From here on, the text describes the original version. Pins, sample counts and
+settings above replace what it says about the Rigol emulation.
 
 The different options as described below are defined in the file app-config.h
 The default configuration is to use rigol-ds over ethernet port 5555

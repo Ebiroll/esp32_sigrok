@@ -1,0 +1,8 @@
+{ "parts": {
+    "display": { "module": "co5300.wasm",
+                 "pins": { "CS": 50, "SCK": 42, "D0": 36, "D1": 51, "D2": 35, "D3": 9, "TE": 43 } },
+    "knob1": { "module": "potentiometer.wasm", "pins": { "W": 46 } },
+    "knob2": { "module": "potentiometer.wasm", "pins": { "W": 47 } }
+  },
+  "wires": [ { "type": "pads", "pads": [48, 53] }, { "type": "pads", "pads": [54, 55] } ]
+}

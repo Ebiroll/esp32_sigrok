@@ -48,16 +48,42 @@
 
 #include "scpi/scpi.h"
 #include "scpi-def.h"
+#include <string.h>
+#include <errno.h>
+#include "analog.h"
+#include "display.h"
+#include "app-config.h"
 
 
 /* a global output buffer to collect output data until it will be 'flushed' */
-#define SCPI_OUPUT_BUFFER_SIZE      (14100)
+#define SCPI_OUPUT_BUFFER_SIZE      2048
 char SCPI_outputBuffer[SCPI_OUPUT_BUFFER_SIZE];
 unsigned int SCPI_outputBuffer_idx = 0;
 
 
+static void send_all(int fd, const char *data, size_t tot) {
+    size_t done = 0;
+    while (done < tot) {
+        int n = write(fd, data + done, tot - done);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                vTaskDelay(1);
+                continue;
+            }
+            break;
+        }
+        done += n;
+    }
+}
+
 size_t SCPI_Write(scpi_t * context, const char * data, size_t len) {
 
+    if (len >= SCPI_OUPUT_BUFFER_SIZE / 2 && context->user_context != NULL) {
+        // A block of samples: straight from the capture buffer to the socket
+        SCPI_Flush(context);
+        send_all(*(int *) (context->user_context), data, len);
+        return len;
+    }
     if ((SCPI_outputBuffer_idx + len) > (SCPI_OUPUT_BUFFER_SIZE - 1)) {
         len = (SCPI_OUPUT_BUFFER_SIZE - 1) - SCPI_outputBuffer_idx; /* limit length to left over space */
         /* apparently there is no mechanism to cope with buffers that are too small */
@@ -91,10 +117,7 @@ scpi_result_t SCPI_Flush(scpi_t * context) {
         //SCPI_outputBuffer_idx++;
 
         int tot=SCPI_outputBuffer_idx;
-        int numWritten=0;
-        while (numWritten<tot) {
-            numWritten+=write(fd,  &SCPI_outputBuffer[numWritten], tot-numWritten);
-        }
+        send_all(fd, SCPI_outputBuffer, tot);
         SCPI_outputBuffer_idx=0;
 
     }
@@ -113,9 +136,9 @@ scpi_result_t SCPI_Control(scpi_t * context, scpi_ctrl_name_t ctrl, scpi_reg_val
     (void) context;
 
     if (SCPI_CTRL_SRQ == ctrl) {
-        fprintf(stderr, "**SRQ: 0x%X (%d)\r\n", val, val);
+        fprintf(stderr, "**SRQ: 0x%X (%d)\r\n", (unsigned)val, (int)val);
     } else {
-        fprintf(stderr, "**CTRL %02x: 0x%X (%d)\r\n", ctrl, val, val);
+        fprintf(stderr, "**CTRL %02x: 0x%X (%d)\r\n", (unsigned)ctrl, (unsigned)val, (int)val);
     }
     return SCPI_RES_OK;
 }
@@ -226,15 +249,13 @@ static void scpi_server_thread(void *arg) {
             scpi_input_buffer, SCPI_INPUT_BUFFER_LENGTH,
             scpi_error_queue_data, SCPI_ERROR_QUEUE_SIZE);
 
-    listenfd = createServer(5555);
+    listenfd = createServer(SCPI_PORT);
 
     while (1) {
         int clifd;
         struct sockaddr_in cliaddr;
         socklen_t clilen;
-        vTaskDelay(500 / portTICK_PERIOD_MS);
-
-        printf("Connection established %s\r\n", inet_ntoa(cliaddr.sin_addr));
+        vTaskDelay(pdMS_TO_TICKS(200));
 
         clilen = sizeof (cliaddr);
         clifd = accept(listenfd, (struct sockaddr *) &cliaddr, &clilen);
@@ -244,6 +265,8 @@ static void scpi_server_thread(void *arg) {
         printf("Connection established %s\r\n", inet_ntoa(cliaddr.sin_addr));
 
         scpi_context.user_context = &clifd;
+        SCPI_outputBuffer_idx = 0;
+        display_set_client(true);
 
         while (1) {
             rc = waitServer(clifd);
@@ -274,6 +297,8 @@ static void scpi_server_thread(void *arg) {
         }
 
         close(clifd);
+        scpi_context.user_context = NULL;
+        display_set_client(false);
     }
 
     return;
@@ -287,6 +312,5 @@ extern uint8_t xtaskListCounter;
 
 void scpi_server_init(TaskHandle_t *pvCreatedTask) {
     printf("scpi server thread\n");
-    sys_thread_t tmp=sys_thread_new("SCPI", scpi_server_thread, NULL, 5 * DEFAULT_THREAD_STACKSIZE, SCPI_THREAD_PRIO);
-    xTaskList[xtaskListCounter]=tmp;
+    xTaskCreate(scpi_server_thread, "SCPI", 8192, NULL, SCPI_THREAD_PRIO, &xTaskList[xtaskListCounter++]);
 }

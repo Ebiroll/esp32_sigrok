@@ -49,3 +49,4 @@ capture/Rigol_functions.pyc
 capture/telnetlib_receive_all.pyc
 capture/captures
 data
+build-*/
