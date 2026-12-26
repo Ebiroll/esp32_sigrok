@@ -198,7 +198,8 @@ logic input is the trigger source:
 | `:LA:FPGA OFF` | the pins of the ESP32-S3, as without FPGA |
 
 With `TEST`, 100 of 100 messages were right at each of 115200, 1M, 2M, 5M and 8M baud
-(`:TEST:BAUD`). Signals from outside on P5 have not been tested yet.
+(`:TEST:BAUD`). Signals from outside on P5 have not been tested yet,
+see [the test with one wire](#test-with-one-wire-p8-to-p5).
 
 ```
 cd fpga
@@ -212,6 +213,41 @@ On this board GPIO5 (FPGA pin 40) is connected to GPIO3, and GPIO48 (P8 pin 5) t
 is not used, and there is no PWM test output.
 
 D0-D7 are P5 pins 1-8 (3.3 V only), pins 9 and 10 are GND.
+
+#### Test with one wire: P8 to P5
+
+This checks the inputs on P5 with a real signal. The ESP32-S3 sends the text "sump UUU" as a
+2400 baud UART on P8, one wire brings it to P5, the FPGA samples it and DSRemote decodes it.
+
+**Status: this test has not been done yet.** So far the FPGA has only sampled the signal from the
+wire inside the board (`:LA:FPGA TEST`).
+
+![One wire from P8 pin 8 to P5 pin 1](tfpga_p8_to_p5.png)
+
+*Drawn from LilyGO's board file. Go by the names printed on the board.*
+
+**Before connecting:** unplug USB. Do not mix up P5 and P3: they look the same, but P3 only takes
+1.8 V and this signal is 3.3 V, which can damage the FPGA. Stay away from pins 11 and 12 (supply).
+
+1. Connect P8 pin 8, printed "47", to P5 pin 1, printed "R2A". No ground wire is needed, both
+   are on the same board.
+2. Plug USB in and load the FPGA. It forgets its design without power:
+   `openFPGALoader -b lilygo-t-fpga fpga/build/la_top.fs`
+3. Press RESET. Close other serial terminals and start `tools/usb_scope.py`. The log should say
+   `fpga: self test ok`.
+4. Connect DSRemote to `127.0.0.1` and set:
+   * CH1 and CH2 off, logic analyzer on
+   * 5 ms/div, trigger on D0, falling edge, holdoff 40 ms
+   * UART decoder on D0, 2400 baud
+
+The test passes if the decoder shows `sump UUU`. One text takes 33 ms, about 7 divisions.
+
+| If you see | Check |
+|---|---|
+| D0 flat, signal on D1 | The wire is in P5 pin 2 ("R2B"), next to the right hole |
+| All inputs flat | CH1 and CH2 must be off, and the wire in P8 "47" |
+| Signal on D0 without the wire | `:LA:FPGA TEST` is on, send `:LA:FPGA ON` |
+| No `fpga: self test ok` in the log | Load the FPGA again, then press RESET |
 
 # ESP32-S31 (Mosaico board)
 
