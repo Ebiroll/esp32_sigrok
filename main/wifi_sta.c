@@ -315,6 +315,7 @@ void wifi_sta_start(void)
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_start());
+    esp_wifi_set_ps(WIFI_PS_NONE);          // power save adds up to 100 ms to every reply
     ESP_ERROR_CHECK(uart_driver_install(CONFIG_ESP_CONSOLE_UART_NUM, 256, 0, 0, NULL, 0));
     // Above the sampler (5), so typing works while it is busy
     xTaskCreate(wifi_task, "wifi_sta", 4096, NULL, 6, NULL);

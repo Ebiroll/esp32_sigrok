@@ -11,7 +11,8 @@
 
 // Test signals, on pins of their own: jumper them to any logic input. They must
 // not share a pin with a logic input, or the jumper would short two outputs.
-#define UART_TEST_OUTPUT 1      // "sump UUU" at 2400 baud on UART_OUTPUT_PIN
+#define UART_TEST_OUTPUT 1      // "sump UUU" on UART_OUTPUT_PIN
+#define UART_TEST_BAUD  2400    // at power-up, see :TEST:BAUD. CH1/CH2 are too slow for more
 #define PWM_TEST_OUTPUT  1      // square wave from LEDC on PULSE_PIN
 #define PWM_TEST_FREQ_HZ 100
 
@@ -35,6 +36,7 @@
 #define ANALOG_CH2_CHAN ADC_CHANNEL_5
 
 #define NUM_SAMPLES     20000   // capture buffer, 10 bytes of RAM per sample
+#define DIGITAL_DMA     1       // 20 MS/s, see digital_dma.c
 #define SAMPLER_CORE    0       // see start_sampling()
 
 // Signal generator on the DAC (:SOURce1 / :SOURce2)
@@ -66,16 +68,31 @@
 // USB (19, 20), the console (43, 44), strapping pins (0, 3, 45, 46) and the
 // RGB LED (38 or 48). No screen, and the S3 has no DAC, so no generator.
 // ---------------------------------------------------------------------------
+#if CONFIG_BOARD_LILYGO_T_FPGA
+// LilyGO T-FPGA on its carrier board. D0-D7 are pins 1-8 of connector P6, the rest is on P8.
+// Not usable: 1-6 go to the FPGA, 38-40 to the power chip, 46 to the blue LED.
+#define LOGIC_PINS { 18, 21, 16, 17, 12, 10, 14, 13,   /* D0-D7:  P6 pins 1-8 */ \
+                     11, 15, 8, -1, -1, -1, -1, -1 }   /* D8-D10: P8 pins 1, 2, 6 */
+#define UART_OUTPUT_PIN 47      // UART test output, P8 pin 8
+#define PULSE_PIN       48      // PWM test output, P8 pin 5
+#define ANALOG_CH1_GPIO 7       // P8 pin 3
+#define ANALOG_CH1_CHAN ADC_CHANNEL_6
+#define ANALOG_CH2_GPIO 9       // P8 pin 4
+#define ANALOG_CH2_CHAN ADC_CHANNEL_8
+#define PMU_SDA_PIN     38
+#define PMU_SCL_PIN     39
+#else
 #define LOGIC_PINS { 4, 5, 6, 7, 15, 16, 17, 18,      /* D0-D7 */ \
                      8, 9, 10, 11, 12, 13, 14, 21 }    /* D8-D15 */
 #define UART_OUTPUT_PIN 40      // UART test output
-#define UART_RX_PIN     -1
 #define PULSE_PIN       41      // PWM test output
 #define ANALOG_CH1_GPIO 1
-#define ANALOG_CH1_UNIT ADC_UNIT_1
 #define ANALOG_CH1_CHAN ADC_CHANNEL_0
 #define ANALOG_CH2_GPIO 2
 #define ANALOG_CH2_CHAN ADC_CHANNEL_1
+#endif
+#define UART_RX_PIN     -1
+#define ANALOG_CH1_UNIT ADC_UNIT_1
 #define NUM_SAMPLES     14000
 #define FAST_DIGITAL    1       // all logic pins are below GPIO32, see capture_fast()
 #if CONFIG_FREERTOS_UNICORE
@@ -103,6 +120,7 @@
 #define ANALOG_CH2_CHAN ADC_CHANNEL_3
 #define NUM_SAMPLES     10240   // leaves about 100 kB for Wi-Fi
 #define FAST_DIGITAL    1       // all logic pins are below GPIO32, see capture_fast()
+#define DIGITAL_DMA     1       // 20 MS/s, see digital_dma.c. NUM_SAMPLES must be a multiple of 256
 #if CONFIG_FREERTOS_UNICORE
 #define SAMPLER_CORE    0
 #else
@@ -118,3 +136,4 @@
 #endif
 
 #define SCPI_PORT 5555
+#define SCPI_RIGOL_PORT 5556   // the same for sigrok's tcp-rigol: replies start with their length

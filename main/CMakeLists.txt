@@ -3,9 +3,15 @@
 # sump_server.c, read_chars.c), the TFT preview (draw_osc.c) and the DMA
 # experiments (sampler.c, collector.c) use ESP32-only peripherals and drivers
 # removed from ESP-IDF 6, so they are not built.
+idf_build_get_property(target IDF_TARGET)
+if(target STREQUAL "esp32s31")
+    set(parlio esp_driver_parlio esp_hal_parlio)    # digital_dma.c
+endif()
 idf_component_register(
     SRCS
         "analog.c"
+        "digital_dma.c"
+        "board_power.c"
         "app_main.c"
         "display.c"
         "siggen.c"
@@ -28,6 +34,8 @@ idf_component_register(
         esp_driver_rmt
         esp_driver_dac
         esp_driver_gptimer
+        esp_driver_i2c
+        ${parlio}
         nvs_flash
         lwip
 )

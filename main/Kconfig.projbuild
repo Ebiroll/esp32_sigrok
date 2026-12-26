@@ -1,3 +1,14 @@
+menu "Scope board"
+
+config BOARD_LILYGO_T_FPGA
+    bool "LilyGO T-FPGA (ESP32-S3 with Gowin FPGA) on its carrier board"
+    depends on IDF_TARGET_ESP32S3
+    default n
+    help
+        Uses the pins of connectors P6 and P8, and switches on the power of the FPGA.
+
+endmenu
+
 menu "Wifi and TFT Configuration"
 
 config WIFI_SSID

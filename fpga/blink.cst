@@ -1,0 +1,5 @@
+// Bank 1 (clk) has 3.3 V. Bank 3 (led) is fixed at 1.8 V
+IO_LOC "clk" 45;
+IO_PORT "clk" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC "led" 15;
+IO_PORT "led" IO_TYPE=LVCMOS18 PULL_MODE=NONE DRIVE=8;

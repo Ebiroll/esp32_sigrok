@@ -728,7 +728,7 @@ static scpi_result_t la_pins_query(scpi_t * context) {
 // MDEP is the largest memory depth. What the chip does not have is left out.
 static scpi_result_t sys_pins_query(scpi_t * context) {
     char s[120];
-    int len = snprintf(s, sizeof(s), "CH1=GPIO%d,CH2=GPIO%d,MDEP=%d",
+    int len = snprintf(s, sizeof(s), "CH1=GPIO%d,CH2=GPIO%d,MDEP=%d,FRAME=1",
                        ANALOG_CH1_GPIO, ANALOG_CH2_GPIO, NUM_SAMPLES);
 #if SIGGEN_CHANNELS > 0
     len += snprintf(s + len, sizeof(s) - len, ",GEN1=GPIO%d,GEN2=GPIO%d", DAC1_GPIO, DAC2_GPIO);
@@ -756,6 +756,25 @@ static scpi_result_t query_test_output(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+#if UART_TEST_OUTPUT
+// Non-standard ":TEST:BAUD <n>": speed of the UART test signal
+static scpi_result_t set_test_baud(scpi_t * context) {
+    int32_t baud;
+    if (!SCPI_ParamInt32(context, &baud, TRUE)) return SCPI_RES_ERR;
+    if (baud < 300 || baud > 1000000) {
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_ERR;
+    }
+    test_baud_set(baud);
+    return SCPI_RES_OK;
+}
+
+static scpi_result_t query_test_baud(scpi_t * context) {
+    SCPI_ResultInt32(context, test_baud_get());
+    return SCPI_RES_OK;
+}
+#endif
+
 static scpi_result_t la_stat_query(scpi_t * context) {
 
 /*
@@ -763,6 +782,7 @@ Returned Format:
 Query returns “DC”,“AC” or “GND”. 
 The double quotes are not returned.
 */
+    set_sigrok_client(true);            // only sigrok asks this
     SCPI_ResultMnemonic(context, "1");
 
 
@@ -846,6 +866,9 @@ static scpi_result_t trig_edge_level(scpi_t * context) {
 int times_called=0;
 
 
+static void started(void);
+void scpi_release_capture(void);
+
 static scpi_result_t run_to_the_hills(scpi_t * context) {
   /*
   The  command  initiates
@@ -858,6 +881,7 @@ times_called=0;
 printf("RUN\n");
 #ifdef START_SAMPLE_TASK
 start_sampling(false);
+started();
 #endif
 return SCPI_RES_OK;
 }
@@ -1014,6 +1038,8 @@ int readChannel=0;      // 0 = CHAN1, 1 = CHAN2
 
 
 
+void scpi_reply_size(size_t total);     // scpi_sock_server.c
+
 //http://int.rigol.com/File/TechDoc/20151218/MSO1000Z&DS1000Z_ProgrammingGuide_EN.pdf
 static scpi_result_t wav_data(scpi_t * context) {
     // Sent straight from the published capture, which stays unchanged meanwhile.
@@ -1022,6 +1048,9 @@ static scpi_result_t wav_data(scpi_t * context) {
     capture_lock();
     int n = get_last_sample_count();
     if (n < 1) n = memLen;                      // nothing captured yet
+    char digits[12];
+    const int bytes = readDigitalFull ? 2 * n : n;
+    scpi_reply_size(2 + snprintf(digits, sizeof(digits), "%d", bytes) + bytes + 1);
     if (readDigitalFull) {
         SCPI_ResultArbitraryBlock(context, get_digital_values(), 2 * n);    // little endian
     } else if (readDigital) {
@@ -1041,17 +1070,37 @@ static scpi_result_t wav_yref(scpi_t * context) {
 }
 
 
+// sigrok asks for the status before it reads each channel. Say READ until there is a capture
+// from after the start, then hold it, so that all channels come from the same one.
+// Its next frame begins with :WAV:MODE, which lets the sampling go on.
+static uint32_t start_count;            // captures at the last start
+static bool held;
+
+static void started(void)
+{
+    start_count = get_capture_count();
+    held = false;
+}
+
+// Goes on sampling if wav_stat() stopped it
+void scpi_release_capture(void)
+{
+    if (!held) return;
+    start_sampling(false);
+    started();
+}
+
 static scpi_result_t wav_stat(scpi_t * context) {
     char tmp_buff[20];
 
-    if (get_trig_state()==Running) {
-      sprintf(tmp_buff,"READ,%d",(int)memLen);
-      stop_aquisition();
-      printf("---->%s",tmp_buff);
+    if (get_trig_state() != Stopped && get_capture_count() == start_count) {
+        sprintf(tmp_buff,"READ,0");
     } else {
-      sprintf(tmp_buff,"IDLE,%d",(int)memLen);
-      stop_aquisition();
-      printf("---->%s",tmp_buff);
+        if (get_trig_state() != Stopped) {
+            stop_and_wait();
+            held = true;
+        }
+        sprintf(tmp_buff,"IDLE,%d",(int)memLen);
     }
     SCPI_ResultCharacters(context, tmp_buff,strlen(tmp_buff));
 
@@ -1298,6 +1347,7 @@ times_called=0;
 printf("SINGLE\n");
 #ifdef START_SAMPLE_TASK
 start_sampling(true);
+started();
 #endif
 
    return SCPI_RES_OK;
@@ -1308,6 +1358,7 @@ start_sampling(true);
 static scpi_result_t set_wav_mode(scpi_t * context) {
     const char *result;
     size_t len;
+    scpi_release_capture();
     if (SCPI_ParamCharacters(context, &result, &len,TRUE)) {
         return SCPI_RES_OK;
     }
@@ -1687,14 +1738,20 @@ static scpi_result_t trig_swe_set(scpi_t * context) {
     return SCPI_RES_OK;
 }
 static char trig_coup_val[8] = "DC";
-static float trig_hold_val = 1e-7f;
 static scpi_result_t trig_coupQ(scpi_t * context) { SCPI_ResultMnemonic(context, trig_coup_val); return SCPI_RES_OK; }
 static scpi_result_t trig_coup(scpi_t * context) {
     return param_word(context, trig_coup_val, sizeof trig_coup_val) ? SCPI_RES_OK : SCPI_RES_ERR;
 }
-static scpi_result_t trig_holdQ(scpi_t * context) { SCPI_ResultFloat(context, trig_hold_val); return SCPI_RES_OK; }
+static scpi_result_t trig_holdQ(scpi_t * context) {
+    float h = trig_get_holdoff();
+    SCPI_ResultFloat(context, h < 1e-7f ? 1e-7f : h);
+    return SCPI_RES_OK;
+}
 static scpi_result_t trig_hold(scpi_t * context) {
-    return SCPI_ParamFloat(context, &trig_hold_val, TRUE) ? SCPI_RES_OK : SCPI_RES_ERR;
+    float v;
+    if (!SCPI_ParamFloat(context, &v, TRUE)) return SCPI_RES_ERR;
+    trig_set_holdoff(v);
+    return SCPI_RES_OK;
 }
 static scpi_result_t trig_tfor(scpi_t * context) { trig_force(); return SCPI_RES_OK; }
 static scpi_result_t trig_tlha(scpi_t * context) { trig_level_50(); return SCPI_RES_OK; }
@@ -1722,6 +1779,52 @@ static scpi_result_t meas_coun_src(scpi_t * context) {
     char w[12];
     if (!param_word(context, w, sizeof w)) return SCPI_RES_ERR;
     counter_src = parse_source(w);          // OFF and unknown names -> off
+    return SCPI_RES_OK;
+}
+
+// Non-standard ":WAVeform:FRAMe? <mask>[,<seq>]": state and samples in one reply, all
+// from the same capture. mask: 1 = CH1, 2 = CH2, 4 = logic. Replies with a block: this
+// header, then CH1 and CH2 (1 byte per sample, as :WAV:DATA?) and the logic samples
+// (2 bytes, D0 in bit 0). Without samples when <seq> is still the latest capture.
+typedef struct __attribute__((packed)) {    // little endian
+    char magic[4];                          // "EFR1"
+    uint32_t seq;
+    uint8_t state;                          // 0 TD, 1 WAIT, 2 RUN, 3 AUTO, 5 STOP
+    uint8_t sweep;                          // 0 AUTO, 1 NORMAL, 2 SINGLE
+    uint8_t mask;                           // what follows
+    uint8_t reserved;
+    uint32_t samples;
+    float xorigin, interval;                // s
+    float rate;                             // samples/s that were really taken
+    float nominal;                          // samples/s of the time scale
+    uint32_t depth;
+    float counter;                          // Hz
+} frame_header_t;
+
+static scpi_result_t wav_frame(scpi_t * context) {
+    static const uint8_t states[] = { [Triggered] = 0, [Auto] = 3, [Running] = 2, [Waiting] = 1, [Stopped] = 5 };
+    uint32_t mask, seq = 0;
+    if (!SCPI_ParamUInt32(context, &mask, TRUE)) return SCPI_RES_ERR;
+    const bool has_seq = SCPI_ParamUInt32(context, &seq, FALSE);
+    capture_info_t info;
+    capture_lock();
+    get_capture_info(&info);
+    frame_header_t h = {
+        .magic = { 'E', 'F', 'R', '1' }, .seq = info.seq, .state = states[get_trig_state()],
+        .sweep = (uint8_t)trig_get_sweep(), .samples = info.samples,
+        .xorigin = info.xorigin, .interval = info.interval, .rate = info.rate,
+        .nominal = 1e9f / (float)get_sample_period_ns(), .depth = get_mem_depth(),
+        .counter = counter_src >= 0 ? measure_frequency(counter_src) : 0,
+    };
+    h.mask = (has_seq && seq == info.seq) || info.samples < 1 ? 0 : mask & 7;
+    const int n = info.samples;
+    SCPI_ResultArbitraryBlockHeader(context, sizeof(h) + (h.mask & 1 ? n : 0) + (h.mask & 2 ? n : 0)
+                                             + (h.mask & 4 ? 2 * n : 0));
+    SCPI_ResultArbitraryBlockData(context, &h, sizeof(h));
+    if (h.mask & 1) SCPI_ResultArbitraryBlockData(context, get_values_ch(0), n);
+    if (h.mask & 2) SCPI_ResultArbitraryBlockData(context, get_values_ch(1), n);
+    if (h.mask & 4) SCPI_ResultArbitraryBlockData(context, get_digital_values(), 2 * n);
+    capture_unlock();
     return SCPI_RES_OK;
 }
 static scpi_result_t meas_coun_valQ(scpi_t * context) {
@@ -1841,9 +1944,14 @@ const scpi_command_t scpi_commands[] = {
 
     { .pattern = ":LA:STAT?", .callback = la_stat_query,},
     { .pattern = ":LA:PINS?", .callback = la_pins_query,},
+    { .pattern = ":WAVeform:FRAMe?", .callback = wav_frame,},
     { .pattern = ":SYSTem:PINS?", .callback = sys_pins_query,},
     { .pattern = ":TEST:OUTPut", .callback = set_test_output,},
     { .pattern = ":TEST:OUTPut?", .callback = query_test_output,},
+#if UART_TEST_OUTPUT
+    { .pattern = ":TEST:BAUD", .callback = set_test_baud,},
+    { .pattern = ":TEST:BAUD?", .callback = query_test_baud,},
+#endif
 
     { .pattern = ":TIM:SCAL", .callback = set_time_scale,},
 
@@ -1859,14 +1967,14 @@ const scpi_command_t scpi_commands[] = {
     { .pattern = ":LA:DIG5:DISP?", .callback = chan_disp_on,},
     { .pattern = ":LA:DIG6:DISP?", .callback = chan_disp_on,},
     { .pattern = ":LA:DIG7:DISP?", .callback = chan_disp_on,},
-    { .pattern = ":LA:DIG8:DISP?", .callback = chan_disp_off,},
-    { .pattern = ":LA:DIG9:DISP?", .callback = chan_disp_off,},
-    { .pattern = ":LA:DIG10:DISP?", .callback = chan_disp_off,},
-    { .pattern = ":LA:DIG11:DISP?", .callback = chan_disp_off,},
-    { .pattern = ":LA:DIG12:DISP?", .callback = chan_disp_off,},
-    { .pattern = ":LA:DIG13:DISP?", .callback = chan_disp_off,},
-    { .pattern = ":LA:DIG14:DISP?", .callback = chan_disp_off,},
-    { .pattern = ":LA:DIG15:DISP?", .callback = chan_disp_off,},
+    { .pattern = ":LA:DIG8:DISP?", .callback = chan_disp_on,},
+    { .pattern = ":LA:DIG9:DISP?", .callback = chan_disp_on,},
+    { .pattern = ":LA:DIG10:DISP?", .callback = chan_disp_on,},
+    { .pattern = ":LA:DIG11:DISP?", .callback = chan_disp_on,},
+    { .pattern = ":LA:DIG12:DISP?", .callback = chan_disp_on,},
+    { .pattern = ":LA:DIG13:DISP?", .callback = chan_disp_on,},
+    { .pattern = ":LA:DIG14:DISP?", .callback = chan_disp_on,},
+    { .pattern = ":LA:DIG15:DISP?", .callback = chan_disp_on,},
     { .pattern = ":LA:DIG16:DISP?", .callback = chan_disp_off,},
 
 
@@ -1876,6 +1984,7 @@ const scpi_command_t scpi_commands[] = {
    { .pattern = ":LA:DIG3:DISP", .callback = chan_la_disp0,},
    { .pattern = ":LA:DIG4:DISP", .callback = chan_la_disp0,},
    { .pattern = ":LA:DIG5:DISP", .callback = chan_la_disp0,},
+   { .pattern = ":LA:DIG6:DISP", .callback = chan_la_disp0,},
    { .pattern = ":LA:DIG7:DISP", .callback = chan_la_disp0,},
    { .pattern = ":LA:DIG8:DISP", .callback = chan_la_disp0,},
    { .pattern = ":LA:DIG9:DISP", .callback = chan_la_disp0,},

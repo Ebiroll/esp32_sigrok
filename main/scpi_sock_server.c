@@ -76,13 +76,43 @@ static void send_all(int fd, const char *data, size_t tot) {
     }
 }
 
+// On SCPI_RIGOL_PORT every reply starts with its length, 4 bytes, little endian. sigrok's
+// plain "tcp-raw" can't see where a reply ends, and gives up after one frame.
+static bool framed;
+static size_t reply_left;               // of a reply whose length was sent already
+
+static void send_length(int fd, size_t n) {
+    const char b[4] = { n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >> 24) & 255 };
+    send_all(fd, b, 4);
+}
+
+// For replies that are not sent in one piece: the size, with the newline
+void scpi_reply_size(size_t total) {
+    if (!framed) return;
+    send_length(*(int *) (scpi_context.user_context), total);
+    reply_left = total;
+}
+
+static void send_reply(int fd, const char *data, size_t n) {
+    if (framed && n > 0) {
+        if (reply_left == 0) send_length(fd, n);
+        else reply_left -= n < reply_left ? n : reply_left;
+    }
+    send_all(fd, data, n);
+}
+
+void scpi_release_capture(void);        // scpi-def.c
+
 size_t SCPI_Write(scpi_t * context, const char * data, size_t len) {
 
     if (len >= SCPI_OUPUT_BUFFER_SIZE / 2 && context->user_context != NULL) {
         // A block of samples: straight from the capture buffer to the socket
         SCPI_Flush(context);
-        send_all(*(int *) (context->user_context), data, len);
+        send_reply(*(int *) (context->user_context), data, len);
         return len;
+    }
+    if ((SCPI_outputBuffer_idx + len) > (SCPI_OUPUT_BUFFER_SIZE - 1) && context->user_context != NULL) {
+        SCPI_Flush(context);
     }
     if ((SCPI_outputBuffer_idx + len) > (SCPI_OUPUT_BUFFER_SIZE - 1)) {
         len = (SCPI_OUPUT_BUFFER_SIZE - 1) - SCPI_outputBuffer_idx; /* limit length to left over space */
@@ -117,7 +147,7 @@ scpi_result_t SCPI_Flush(scpi_t * context) {
         //SCPI_outputBuffer_idx++;
 
         int tot=SCPI_outputBuffer_idx;
-        send_all(fd, SCPI_outputBuffer, tot);
+        send_reply(fd, SCPI_outputBuffer, tot);
         SCPI_outputBuffer_idx=0;
 
     }
@@ -250,6 +280,7 @@ static void scpi_server_thread(void *arg) {
             scpi_error_queue_data, SCPI_ERROR_QUEUE_SIZE);
 
     listenfd = createServer(SCPI_PORT);
+    int rigolfd = createServer(SCPI_RIGOL_PORT);
 
     while (1) {
         int clifd;
@@ -260,9 +291,19 @@ static void scpi_server_thread(void *arg) {
         clilen = sizeof (cliaddr);
         clifd = accept(listenfd, (struct sockaddr *) &cliaddr, &clilen);
 
+        framed = clifd < 0;
+        if (framed) {
+            clilen = sizeof (cliaddr);
+            clifd = accept(rigolfd, (struct sockaddr *) &cliaddr, &clilen);
+        }
         if (clifd < 0) continue;
+        reply_left = 0;
+        set_sigrok_client(false);
 
-        printf("Connection established %s\r\n", inet_ntoa(cliaddr.sin_addr));
+        printf("Connection established %s, port %d%s\r\n", inet_ntoa(cliaddr.sin_addr),
+               framed ? SCPI_RIGOL_PORT : SCPI_PORT, framed ? " (tcp-rigol)" : "");
+        int nodelay = 1;                    // don't hold back the end of a reply
+        setsockopt(clifd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
         scpi_context.user_context = &clifd;
         SCPI_outputBuffer_idx = 0;
@@ -299,6 +340,7 @@ static void scpi_server_thread(void *arg) {
         close(clifd);
         scpi_context.user_context = NULL;
         display_set_client(false);
+        scpi_release_capture();
     }
 
     return;
@@ -312,5 +354,7 @@ extern uint8_t xtaskListCounter;
 
 void scpi_server_init(TaskHandle_t *pvCreatedTask) {
     printf("scpi server thread\n");
-    xTaskCreate(scpi_server_thread, "SCPI", 8192, NULL, SCPI_THREAD_PRIO, &xTaskList[xtaskListCounter++]);
+    // Not on the core that samples, when that is core 1
+    xTaskCreatePinnedToCore(scpi_server_thread, "SCPI", 8192, NULL, SCPI_THREAD_PRIO, &xTaskList[xtaskListCounter++],
+                            SAMPLER_CORE == 1 ? 0 : tskNO_AFFINITY);
 }

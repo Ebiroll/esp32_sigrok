@@ -13,8 +13,11 @@
  * the timebase offset. AUTO sweep forces a capture when no edge comes, NORMAL
  * waits, SINGLE captures once and stops.
  *
- * When neither CH1 nor CH2 is needed, fast time scales use capture_fast(): a
- * loop in IRAM that reads the GPIO input register on a grid of CPU cycles.
+ * When neither CH1 nor CH2 is needed, fast time scales don't sample here:
+ * - classic ESP32 and ESP32-S31: capture_dma(). The hardware samples without a break into a ring
+ *   buffer (digital_dma.c), the trigger is searched for in what it has written.
+ * - ESP32-S3, or when the DMA does not work: capture_fast(), a loop in IRAM that
+ *   reads the GPIO input register on a grid of CPU cycles.
  *
  * Portable between ESP32, ESP32-S3 and ESP32-S31 (IDF >= 5.x).
  */
@@ -41,6 +44,10 @@
 #include "hal/adc_ll.h"
 #include "hal/adc_hal_common.h"
 #include "app-config.h"
+#if DIGITAL_DMA
+#include "digital_dma.h"
+#include "dma_ring.h"
+#endif
 
 static const char *TAG = "sampler";
 
@@ -68,6 +75,8 @@ static volatile float trig_level_v = 1.65f;
 static volatile sweep_t sweep = SWEEP_AUTO;
 static volatile float time_offset_s = 0.0f;
 static volatile bool force_trig = false;
+static volatile float holdoff_s = 0.0f;         // no new trigger for this long after a trigger
+static int64_t holdoff_until = 0;               // us
 static volatile uint32_t cfg_gen = 0;           // bumped by every setting that changes a capture
 
 static int maxSamples = 1400;
@@ -78,14 +87,18 @@ static int64_t sample_period_ns = 100000;          // 10 ms/div default
 static union {
     int16_t  mv[2][NUM_SAMPLES];
     uint32_t raw[NUM_SAMPLES];                  // capture_fast(): GPIO input register
-} ring;
+                                                // capture_dma(): 2 * NUM_SAMPLES logic samples
+} ring __attribute__((aligned(64)));
 #define ring_mv ring.mv
-static uint16_t ring_dig[NUM_SAMPLES];
+static uint16_t digital_buf[2][NUM_SAMPLES];
+static uint16_t *ring_dig = digital_buf[0];    // being filled; capture_dma() swaps the two
 // Published capture, read by SCPI and the display
 static uint8_t  analog_bytes[2][NUM_SAMPLES];  // Rigol byte format, 127 = centre
-static uint16_t digital_in_values[NUM_SAMPLES];
+static uint16_t *digital_in_values = digital_buf[1];
 static volatile int last_samples = 0;
 static int64_t pub_period_ns = 100000;
+static int pub_pre = 0;                        // samples before the trigger
+static float pub_rate = 0;                     // samples/s that were really taken
 static SemaphoreHandle_t pub_mutex;            // held while a capture is published or sent
 
 static volatile TrigState_t g_trig_state = Stopped;
@@ -250,6 +263,8 @@ float trig_get_level(void) { return trig_level_v; }
 void trig_set_sweep(sweep_t s) { sweep = s; cfg_gen++; }
 sweep_t trig_get_sweep(void) { return sweep; }
 void trig_force(void) { force_trig = true; }
+void trig_set_holdoff(float s) { holdoff_s = s < 0 ? 0 : s > 10 ? 10 : s; holdoff_until = 0; cfg_gen++; }
+float trig_get_holdoff(void) { return holdoff_s; }
 void set_time_offset(float s) { time_offset_s = s; cfg_gen++; }
 float get_time_offset(void) { return time_offset_s; }
 void chan_set_display(int ch, bool on) { if (ch == 0 || ch == 1) ch_on[ch] = on; }
@@ -266,8 +281,26 @@ float get_achieved_rate(void) { return achieved_rate; }
 
 // Number of samples before the trigger point, from the timebase offset:
 // the screen centre is at trigger time + offset.
+// sigrok's Rigol driver has some peculiarities:
+// - it gets only the first half of the logic samples. So put the trigger near the start.
+// - it knows no sample rate, and can't decode, unless CH1 or CH2 is on. So don't let these
+//   prevent fast digital sampling; at such speeds the ADC can't follow anyway.
+static volatile bool sigrok_client = false;
+
+void set_sigrok_client(bool on)
+{
+    if (on != sigrok_client) { sigrok_client = on; cfg_gen++; }
+}
+
+static bool digital_only(int64_t period)
+{
+    if (trig_src < TRIG_SRC_D0) return false;
+    return (!ch_on[0] && !ch_on[1]) || (sigrok_client && period <= 20000);
+}
+
 static int pre_trigger_samples(int n, int64_t period)
 {
+    if (sigrok_client) return n / 20;
     int pre = n / 2 - (int)(time_offset_s * 1e9f / (float)period);
     if (pre < 0) pre = 0;
     if (pre > n - 1) pre = n - 1;
@@ -365,7 +398,7 @@ typedef enum { CAP_DONE, CAP_STOPPED, CAP_RESTART } cap_result_t;
 
 // Capture one frame into the ring. A setting changed while waiting for the
 // trigger restarts the frame with the new settings, like a real scope.
-static cap_result_t capture_frame(int n, int64_t period, int *trig_k_out, bool *triggered_out)
+static cap_result_t capture_frame(int n, int64_t period, int *trig_k_out, bool *triggered_out, int *pre_out)
 {
     const uint32_t gen = cfg_gen;
     const int pre = pre_trigger_samples(n, period);
@@ -421,9 +454,10 @@ static cap_result_t capture_frame(int n, int64_t period, int *trig_k_out, bool *
         if (trig_k < 0) {
             bool hit = edge_check(&edge, src, slope, src == TRIG_SRC_CH2 ? a1 : a0, d);
             if (slot >= pre) {
-                if (hit) {
+                if (hit && now >= holdoff_until) {
                     trig_k = slot;
                     triggered = true;
+                    holdoff_until = now + (int64_t)(holdoff_s * 1e6f);
                 } else if (force_trig || (sweep == SWEEP_AUTO && now > give_up)) {
                     trig_k = slot;              // AUTO / :TFORce: take what is there
                     force_trig = false;
@@ -445,6 +479,7 @@ static cap_result_t capture_frame(int n, int64_t period, int *trig_k_out, bool *
     if (span > 0) achieved_rate = reads * 1e6f / (float)span;
     *trig_k_out = trig_k - pre;               // ring slot of the first published sample
     *triggered_out = triggered;
+    *pre_out = pre;
     return CAP_DONE;
 }
 
@@ -495,7 +530,7 @@ static uint16_t raw_to_logic(uint32_t in)
 
 static bool fast_usable(int n, int64_t period)
 {
-    return !ch_on[0] && !ch_on[1] && trig_src >= TRIG_SRC_D0 && n * period <= FAST_MAX_CAPTURE_US * 1000LL;
+    return digital_only(period) && n * period <= FAST_MAX_CAPTURE_US * 1000LL;
 }
 
 // Captures and publishes one frame
@@ -517,6 +552,10 @@ static cap_result_t capture_fast(int n, int64_t period, bool *triggered)
         const int fpre = (pre + rep - 1) / rep, fn = fpre + (n - pre + rep - 1) / rep;
         const uint32_t cyc = (uint32_t)(period * rep * mhz / 1000);
         const int64_t waited = esp_timer_get_time() - begin;
+        if (esp_timer_get_time() < holdoff_until) {
+            vTaskDelay(1);
+            continue;
+        }
         const bool force = force_trig || (sweep == SWEEP_AUTO && waited > AUTO_TIMEOUT_US);
         const uint32_t slice = (uint32_t)((fpre * period * rep / 1000 + FAST_SLICE_US) * mhz);
 
@@ -539,6 +578,7 @@ static cap_result_t capture_fast(int n, int64_t period, bool *triggered)
         force_trig = false;
         *triggered = !force;
         achieved_rate = 1e9f / (float)(period * rep);
+        if (!force) holdoff_until = esp_timer_get_time() - (n - pre) * period / 1000 + (int64_t)(holdoff_s * 1e6f);
 
         capture_lock();
         const uint8_t zero[2] = { mv_to_byte(0, 0), mv_to_byte(1, 0) };
@@ -549,14 +589,151 @@ static cap_result_t capture_fast(int n, int64_t period, bool *triggered)
         memset(analog_bytes[0], zero[0], n);
         memset(analog_bytes[1], zero[1], n);
         pub_period_ns = period;
+        pub_pre = pre;
+        pub_rate = achieved_rate;
         last_samples = n;
+        capture_count++;
         capture_unlock();
         return CAP_DONE;
     }
 }
 #endif
 
-static void publish(int first, int n, int64_t period)
+#if DIGITAL_DMA
+static bool dma_failed = false;
+
+#define DMA_RING (DMA_BLOCKS(2 * NUM_SAMPLES) * DMA_BLOCK)      // samples
+
+// Slower than the hardware can: take every dma_skip()th sample
+static int dma_skip(int64_t period) { return (int)((period + DMA_SLOWEST_NS - 1) / DMA_SLOWEST_NS); }
+
+static bool dma_usable(int n, int64_t period)
+{
+    return !dma_failed && digital_only(period) && period <= DMA_MAX_NS
+        && (int64_t)n * dma_skip(period) <= DMA_RING - 4 * DMA_BLOCK;
+}
+
+// Captures and publishes one frame. The DMA goes on sampling meanwhile and until the
+// next call, so one buffer is filled while the other is sent, and an edge right after
+// this frame can trigger the next one.
+static cap_result_t capture_dma(int n, int64_t period, bool *triggered)
+{
+    static int64_t scan;                        // edges before this one are dealt with
+    if (!dma_init(ring.raw, 2 * NUM_SAMPLES, logic_pins)) {
+        dma_failed = true;
+        return CAP_RESTART;
+    }
+    const uint32_t gen = cfg_gen;
+    const int pre = pre_trigger_samples(n, period);
+    const uint16_t bit = 1u << (trig_src - TRIG_SRC_D0);
+    const TrigType_t slope = trig_slope;
+    const uint16_t up = slope != Neg ? bit : 0, down = slope != Pos ? bit : 0;
+    // Faster than the hardware can: repeat samples, so the time axis stays right
+    const int rep = period >= dma_min_period() ? 1 : (int)((dma_min_period() + period - 1) / period);
+    const int skip = dma_skip(period);
+    const int fpre = (pre * skip + rep - 1) / rep, fpost = ((n - pre) * skip + rep - 1) / rep;
+    const int sp = (int)(period * rep / skip);
+    const uint32_t words = DMA_RING / 2;        // two samples each
+    // Is there time to copy a frame before the DMA has come round to it?
+    const bool stop_to_copy = (int64_t)(DMA_RING - 3 * DMA_BLOCK - fpre - fpost) * sp < 1500000;
+    const bool may_sleep = (int64_t)(DMA_RING / 2) * sp > 4000000;     // half the ring lasts 4 ms
+
+    const int64_t begin = esp_timer_get_time();
+    int64_t next_yield = begin + WAIT_YIELD_US, progress = begin, seen = -1;
+    int64_t trig = -1;
+    bool forced = false;
+    for (;;) {
+        if (stop_aq) return CAP_STOPPED;
+        if (cfg_gen != gen) return CAP_RESTART;
+        if (dma_period() != sp) {
+            if (!dma_start(sp)) { dma_failed = true; return CAP_RESTART; }
+            scan = 0;
+            trig = -1;
+            seen = -1;
+            progress = esp_timer_get_time();
+        }
+        int64_t oldest;
+        const int64_t done = dma_poll(&oldest);
+        const int64_t now = esp_timer_get_time();
+        if (done != seen) {
+            seen = done;
+            progress = now;
+        } else if ((now - progress) * 1000 > 50000000LL + 3LL * DMA_BLOCK * sp) {
+            ESP_LOGW(TAG, "DMA stopped, the CPU samples instead");
+            dma_stop();
+            dma_failed = true;
+            return CAP_RESTART;
+        }
+
+        if (trig >= 0 && trig - fpre < oldest) trig = -1;       // came too late, take another one
+        if (trig < 0) {
+            int64_t from = oldest + fpre + DMA_BLOCK;           // and a block to have time for the search
+            if (from < scan) from = scan;
+            if (now < holdoff_until) from = done;
+            else if (done - (now - holdoff_until) * 1000 / sp > from) from = done - (now - holdoff_until) * 1000 / sp;
+            if (done > from) {
+                trig = ring_find_edge(ring.raw, words, dma_swapped(), from, done, up, down);
+                forced = false;
+                scan = done;
+                if (trig >= 0) holdoff_until = now - (done - trig) * sp / 1000 + (int64_t)(holdoff_s * 1e6f);
+            }
+            if (trig < 0 && done >= oldest + fpre + fpost
+                && (force_trig || (sweep == SWEEP_AUTO && now - begin > AUTO_TIMEOUT_US))) {
+                trig = done - fpost;                            // take the latest there is
+                forced = true;
+                force_trig = false;
+            }
+        }
+        if (trig < 0 || done < trig + fpost) {
+            if (trig < 0 && now - begin > 50000) g_trig_state = Waiting;
+            if (may_sleep || now > next_yield) {
+                vTaskDelay(1);                                  // let the idle task run
+                next_yield = esp_timer_get_time() + WAIT_YIELD_US;
+            }
+            continue;
+        }
+
+        if (stop_to_copy) {
+            // At 20 MS/s the ring lasts 1 ms: an interruption since the poll above may
+            // have been long enough for the DMA to overwrite this frame
+            dma_stop_poll(&oldest);
+            if (trig - fpre < oldest) { trig = -1; continue; }
+        }
+        uint16_t *dst = ring_dig;
+        if (skip > 1) {
+            for (int j = 0; j < n; j++) ring_copy(ring.raw, words, dma_swapped(), trig - fpre + j * skip, &dst[j], 1);
+        } else if (rep == 1) {
+            ring_copy(ring.raw, words, dma_swapped(), trig - fpre, dst, n);
+        } else {
+            for (int j = 0; j < n; j++) {
+                ring_copy(ring.raw, words, dma_swapped(), trig - fpre + (j - pre + fpre * rep) / rep, &dst[j], 1);
+            }
+        }
+        if (!stop_to_copy) {
+            dma_poll(&oldest);
+            if (trig - fpre < oldest) { trig = -1; continue; }  // overwritten while copying
+        }
+
+        capture_lock();
+        ring_dig = digital_in_values;
+        digital_in_values = dst;
+        const uint8_t zero[2] = { mv_to_byte(0, 0), mv_to_byte(1, 0) };
+        memset(analog_bytes[0], zero[0], n);
+        memset(analog_bytes[1], zero[1], n);
+        pub_period_ns = period;
+        pub_pre = pre;
+        pub_rate = achieved_rate = 1e9f / ((float)sp * skip);
+        last_samples = n;
+        capture_count++;
+        capture_unlock();
+        scan = trig + fpost;
+        *triggered = !forced;
+        return CAP_DONE;
+    }
+}
+#endif
+
+static void publish(int first, int n, int64_t period, int pre)
 {
     capture_lock();
     for (int j = 0; j < n; j++) {
@@ -566,7 +743,10 @@ static void publish(int first, int n, int64_t period)
         analog_bytes[1][j] = mv_to_byte(1, ring_mv[1][r]);
     }
     pub_period_ns = period;
+    pub_pre = pre;
+    pub_rate = achieved_rate;
     last_samples = n;
+    capture_count++;
     capture_unlock();
 }
 
@@ -581,31 +761,45 @@ static void sample_thread(void *param)
         bool triggered;
         if (g_trig_state == Stopped) g_trig_state = Running;
         cap_result_t res;
-#if FAST_DIGITAL
-        const bool fast = fast_usable(n, period);
-        if (fast) res = capture_fast(n, period, &triggered);
-        else
-#else
-        const bool fast = false;
+        int pre = 0;
+        const char *how = "";
+#if DIGITAL_DMA
+        if (dma_usable(n, period)) {
+            res = capture_dma(n, period, &triggered);
+            how = "DMA, ";
+        } else
 #endif
-        res = capture_frame(n, period, &first, &triggered);
+        {
+#if DIGITAL_DMA
+            dma_stop();                         // the other ways use the same memory
+#endif
+#if FAST_DIGITAL
+            if (fast_usable(n, period)) {
+                res = capture_fast(n, period, &triggered);
+                how = "fast digital, ";
+            } else
+#endif
+            res = capture_frame(n, period, &first, &triggered, &pre);
+        }
         if (res == CAP_STOPPED) break;
         if (res == CAP_RESTART) continue;
-        if (!fast) publish(first, n, period);
-        capture_count++;
+        if (!how[0]) publish(first, n, period, pre);
         g_trig_state = triggered ? Triggered : Auto;
 
         if (period != logged_period) {
             logged_period = period;
             ESP_LOGI(TAG, "%speriod %lld ns (%.0f S/s requested), achieved %.0f S/s%s",
-                     fast ? "fast digital, " : "", (long long)period, 1e9 / period, achieved_rate,
+                     how, (long long)period, 1e9 / period, achieved_rate,
                      achieved_rate * period < 0.9e9 ? " - samples repeated" : "");
         }
         if (sweep == SWEEP_SINGLE || single_shot) {
             break;
         }
-        vTaskDelay(pdMS_TO_TICKS(20));       // let the client fetch the frame
+        vTaskDelay(pdMS_TO_TICKS(how[0] == 'D' ? 5 : 20));     // let the client fetch the frame
     } while (!stop_aq);
+#if DIGITAL_DMA
+    dma_stop();
+#endif
 
     g_trig_state = Stopped;
     sample_task = NULL;
@@ -620,6 +814,8 @@ void start_sampling(bool single)
         setup_io();
         io_ready = true;
     }
+    // A stop may still be going on: a RUN right after a STOP must not get lost
+    for (int i = 0; stop_aq && sample_task != NULL && i < 500; i++) vTaskDelay(1);
     single_shot = single;
     if (sample_task != NULL) {
         return;                 // already running, just update mode
@@ -636,6 +832,12 @@ void start_sampling(bool single)
 void stop_aquisition(void)
 {
     stop_aq = true;
+}
+
+void stop_and_wait(void)
+{
+    stop_aq = true;
+    for (int i = 0; sample_task != NULL && i < 500; i++) vTaskDelay(1);
 }
 
 bool samples_finnished(void)
@@ -699,3 +901,11 @@ uint8_t *get_values(void) { return analog_bytes[0]; }
 uint8_t *get_values_ch(int ch) { return analog_bytes[ch ? 1 : 0]; }
 uint16_t *get_digital_values(void) { return digital_in_values; }
 int get_last_sample_count(void) { return last_samples; }
+void get_capture_info(capture_info_t *info)     // call with the capture locked
+{
+    info->seq = capture_count;
+    info->samples = last_samples;
+    info->interval = pub_period_ns * 1e-9f;
+    info->xorigin = -(float)pub_pre * pub_period_ns * 1e-9f;
+    info->rate = pub_rate;
+}

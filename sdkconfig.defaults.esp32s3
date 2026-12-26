@@ -1,3 +1,5 @@
 # ESP32-S3 (4 MB also works on boards with more flash)
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+# Network on core 0, core 1 is for sampling
+CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y

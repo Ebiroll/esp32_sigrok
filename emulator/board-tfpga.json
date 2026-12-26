@@ -1,0 +1,32 @@
+{
+  "parts": {
+    "knob1": {
+      "module": "potentiometer.wasm",
+      "pins": {
+        "W": 7
+      }
+    },
+    "knob2": {
+      "module": "potentiometer.wasm",
+      "pins": {
+        "W": 9
+      }
+    }
+  },
+  "wires": [
+    {
+      "type": "pads",
+      "pads": [
+        47,
+        12
+      ]
+    },
+    {
+      "type": "pads",
+      "pads": [
+        48,
+        16
+      ]
+    }
+  ]
+}

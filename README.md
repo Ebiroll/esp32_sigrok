@@ -36,9 +36,26 @@ commas (`-` = no pin). DSRemote uses it for ESP32 -> "Show ESP32 pin names".
 `:SYSTem:PINS?` returns the other pins, e.g. `CH1=GPIO36,CH2=GPIO39,MDEP=10240,GEN1=GPIO25,...`;
 MDEP is the largest memory depth (`:ACQ:MDEP <samples>|AUTO`, AUTO = 1400).
 
-With CH1 and CH2 both off and a digital trigger source, the ESP32 and S3 sample the
-logic inputs in a tight loop (`capture_fast()` in `main/analog.c`), up to about
-4 MS/s. With an analog channel on, every sample waits for the ADC.
+Ways of sampling, chosen automatically:
+
+| When | How | Speed |
+|---|---|---|
+| CH1 or CH2 is on, or is the trigger source | Every sample waits for the ADC | 10-20 kS/s |
+| Logic only, classic ESP32, 2 ms/div and faster | DMA, without a break (`main/digital_dma.c`) | up to 20 MS/s (tested on an ESP32 rev 1.0) |
+| Logic only, ESP32-S31, 2 ms/div and faster | DMA with the parallel input PARLIO (`main/digital_dma.c`) | up to 20 MS/s (**not yet tested on a real board**) |
+| Logic only, ESP32-S3 (on the classic ESP32 only if the DMA self test fails) | Tight loop on core 1 (`capture_fast()`) | up to about 4 MS/s |
+
+"Logic only" means CH1 and CH2 off and D0-D15 as the trigger source. When a time
+scale asks for more than this, samples are repeated and DSRemote shows the real rate
+in yellow.
+
+`:TRIGger:HOLDoff <s>` ignores edges for that long after a trigger. For a message that
+repeats, use a bit more than its length (0.04 for the UART test signal), so that the
+picture always starts at its first byte.
+
+`:WAVeform:FRAMe? <mask>[,<seq>]` (non-standard) returns the status and all channels of one
+capture in a single reply, see `wav_frame()` in `main/scpi-def.c`. DSRemote uses it, which
+makes the screen update several times faster.
 
 A generator pin is only driven while its output is on (`:SOURce1:OUTPut ON`).
 `:TEST:OUTPut OFF` switches the UART and PWM test signals off and lets their pins float.
@@ -60,8 +77,14 @@ The UART test output sends "sump UUU" at 2400 baud, 8N1, about 14 times a
 second. Connect it with a jumper to any logic input, one after the other, and in
 DSRemote use 5 ms/div with the UART decoder on that channel (2400 baud): it shows
 `73 75 6D 70 20 55 55 55` (or "sump UUU" with the data format ascii). It can also be
-connected to CH1 or CH2, as in the picture at the top. Never connect the two test outputs to each other. In
-the emulator they are already wired: ESP32 and S3 UART to D4 and PWM to D2, S31 UART
+connected to CH1 or CH2, as in the picture at the top.
+
+To test the fast DMA sampling, choose 115200 baud with ESP32 -> Test signal speed in
+DSRemote (SCPI: `:TEST:BAUD 115200`; 300 to 1000000, until the next restart). Turn CH1 and
+CH2 off, trigger on the logic input (falling edge), and use 50 or 100 us/div and 115200 baud
+in the decoder. CH1 and CH2 sample at about 20 kS/s, which is too slow for this.
+
+Never connect the two test outputs to each other. In the emulator they are already wired: ESP32 and S3 UART to D4 and PWM to D2, S31 UART
 to D15 and PWM to D14.
 
 # Classic ESP32
@@ -86,6 +109,37 @@ Pins chosen for an ESP32-S3-DevKitC-1; change them in `main/app-config.h`.
 . ~/esp/esp-idf/export.sh
 idf.py -B build-s3 -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-s3/sdkconfig build
 idf.py -B build-s3 -DSDKCONFIG=build-s3/sdkconfig -p /dev/ttyUSB0 flash monitor
+```
+
+# LilyGO T-FPGA (ESP32-S3 with a Gowin FPGA)
+
+This board needs its own build, because the ESP32-S3 pins 1-6 go to the FPGA:
+
+```
+idf.py -B build-tfpga -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-tfpga/sdkconfig \
+       -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.tfpga" build flash monitor
+```
+
+| Function | Pin on the carrier board (GPIO) |
+|---|---|
+| D0-D7 | P6 pins 1-8 (IO18,21,16,17,12,10,14,13) |
+| D8-D10 | P8 pins 1, 2, 6 (IO11,15,8) |
+| CH1 / CH2 analog, 0-3.1 V | P8 pin 3 (IO7) / P8 pin 4 (IO9) |
+| Test outputs | P8 pin 8 (IO47) = UART, P8 pin 5 (IO48) = PWM |
+
+At power-up the firmware switches on the supplies of the FPGA (`main/board_power.c`). The log
+then says `power: FPGA power on`. The scope does not use the FPGA yet. This build has
+**not been tested on a real board yet**, only in the emulator.
+
+**FPGA signals: P5 takes 3.3 V, but P3 only 1.8 V.** The pins of P3 share their supply with
+the RAM inside the FPGA. The firmware does not change the battery charger settings.
+
+The FPGA can be programmed with open source tools. `fpga/build.sh blink` builds an example that
+blinks the red LED. The [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build) has all
+the tools, for Linux and Windows. openFPGALoader must be 0.13 or newer to know this board:
+
+```
+openFPGALoader -b lilygo-t-fpga blink.fs
 ```
 
 # ESP32-S31 (Mosaico board)
@@ -129,7 +183,7 @@ CHAN1|CHAN2|D0..D15`, `:TRIGger:EDGe:SLOPe POS|NEG|RFAL`, `:TRIGger:EDGe:LEVel`,
 pre-trigger (shifted by the timebase offset). Turning a channel off saves its
 ADC reads, which raises the real sample rate of the other one.
 
-Sampling is done in software: the log prints the requested and achieved
+CH1 and CH2 are sampled in software: the log prints the requested and achieved
 sample rate after each timebase change. The ADC limits it to tens of kS/s;
 the S31 ADC DMA mode tops out at 83.3 kS/s for all channels together.
 
@@ -160,6 +214,7 @@ on the PC, not on the ESP32. The fork adds an ESP32 menu:
 | Show logic analyzer D0-D15 | Shows the logic inputs below the analog channels |
 | Show ESP32 pin names | Labels them with the pins, e.g. GPIO13 instead of D0 |
 | Logic channels & protocol decoder | Chooses the visible inputs and a sigrok decoder (UART, I2C, SPI, CAN, ...) |
+| Trigger holdoff | Ignores edges for some time after a trigger, in ms |
 | Export decoder annotations | Saves the decoded data as text, one annotation per line |
 | Signal generator | Sine, square, ramp or DC on the DAC pins (ESP32 and S31), can turn the test signals off |
 
@@ -170,8 +225,7 @@ To decode a signal:
    with a threshold, by default halfway between the lowest and highest sample.
 3. Set the options, such as the baud rate. A yellow line on the screen tells when the
    baud rate does not fit the signal or when there are too few samples per bit.
-4. Press Stop when a decoder uses several lines and one of them is CH1 or CH2: while
-   running, the lines can come from different captures.
+4. If the picture jumps between parts of a message, set ESP32 -> Trigger holdoff.
 
 Digital inputs can be the trigger source too (Trigger menu -> Source). Drag with the
 middle mouse button to pan, and use the scroll wheel over the waveform to change the
@@ -211,10 +265,8 @@ Also set
 ```
 The for the Rigol, only 1400 of sample buffer is available.
 
-Pin 17 is default connected (with the gpio matrox) (9600 Baud UART output)
-Then start pulseview 
-Replace 127.0.0.1 with your  
-    pulseview -d rigol-ds:conn=tcp-raw/127.0.0.1/5555 -l 5
+Then start pulseview, with the address of your board. See "PulseView and sigrok-cli" below.
+    pulseview -D -d rigol-ds:conn=tcp-rigol/192.168.1.100/5556
 
 Do not use timebase less than 1 ms as timing will not be accurate.
 
@@ -246,16 +298,62 @@ Currenly it only runs with Extra SPIRam
 Analog input is on PIN1
 
 
+# PulseView and sigrok-cli
+
+```
+pulseview -D -d rigol-ds:conn=tcp-rigol/192.168.1.100/5556
+```
+
+Port 5556 is for sigrok's `tcp-rigol` connection. Start PulseView with this command: its Connect
+window offers only "Raw TCP" (`tcp-raw`), and with that, libsigrok 0.5.2 stops after one frame
+with "Read should have been completed".
+
+* Disconnect DSRemote first: only one client at a time.
+* Turn on CH1, even if you only want the logic inputs. Without an analog channel the sigrok driver
+  reports no sample rate, and decoders fail with "Cannot decode without samplerate". With a
+  logic input as trigger and 2 ms/div or faster, CH1 is then shown as a flat line, and the
+  logic inputs are sampled at full speed.
+* Use the data source "Live". "Memory" has no sample rate, so decoders fail. "Segmented" is not
+  supported by the driver, and PulseView 0.4.2 crashes when it shows that error.
+* The driver takes only 700 of the 1400 logic samples, 7 divisions. The trigger is therefore
+  put near the start of the frame.
+* PulseView 0.4.2 may crash when Run is pressed again right after a run ended. This is a bug in
+  PulseView.
+
 # DMA sampling
 
-Note, the only way to make this usable, would to use DMA with a steady campling rate.
-I try to use this in sampler.c, but was not successful 
-If you would like to try, do change to #if 1 in sampler.c and #if 0 in analog.c
-```
-The pixel clock is defined in app-config .h
-    PIXEL_LEDC_PIN 22
-Here I use Pin 27 for debugging (ledPin)
-```
+DMA sampling now works on the classic ESP32. On a real board (chip revision 1.0) UART
+signals of 115200 baud and 1 Mbaud were decoded without errors at 10 MS/s. At 20 MS/s
+the trigger was right in all of 418 captures, and 1 Mbaud was decoded too.
+
+`main/digital_dma.c` samples the logic inputs. It replaces the first attempt in sampler.c,
+which never worked and is not built. I2S0 runs in camera mode with a pixel clock
+from LEDC and writes into a ring buffer all the time. The trigger is searched for in what has
+been written, and one buffer is filled while the other one is sent.
+
+The clock has to pass through a GPIO: GPIO20, which has no pin on most modules, or else
+GPIO33. At the first use a self test checks the speed and the order of the samples. The
+result is in the log (`dma: self test ...`); if it fails, the CPU samples instead.
+A speed test then finds the fastest rate that loses no samples, 20 MS/s at best
+(`dma: fastest sampling: ...`). Faster time scales repeat samples.
+
+At 20 MS/s the ring buffer lasts only 1 ms, so there are short gaps between captures. An
+edge in such a gap is missed.
+
+## ESP32-S31
+
+The S31 uses its parallel input PARLIO with the driver of ESP-IDF, set up like Espressif's
+[logic analyzer example](https://github.com/espressif/esp-idf/tree/master/examples/peripherals/parlio/parlio_rx/logic_analyzer).
+PARLIO makes its own clock, so it needs no pin for it. The trigger search and the
+self tests are the same as on the classic ESP32. The ring holds 30720 samples, 1.5 ms at 20 MS/s.
+
+This has **not been tested on a real board yet**, only with a simulated PARLIO in the emulator.
+esp-emu itself has no PARLIO: there the log says `dma: PARLIO does not answer` and the CPU
+samples instead. On a board, look for `dma: self test, PARLIO, ...: ok` and
+`dma: fastest sampling: 20 MS/s`.
+
+The slowest PARLIO rate used is 200 kS/s. At 1 and 2 ms/div it samples at 200 kS/s and keeps
+every 2nd or 4th sample. With a very large memory depth there, the CPU samples.
 
 # Sump
 You have to change configuration in app-config.h to get this to work
@@ -488,7 +586,8 @@ Change samplerate 10kHz. Its currently hardcoded to sample at this rate.
    I did some experimental aquisition with parallell i2s aquisition in espScope.c
 	 The idea was to to route out the audio PLL signal and use as PCLK input
    Also the HSYNC and VSYNC siglnals must be HIGH for DMA sampling to work
-   However, I never got this to work. Probably some other clock signal is missing.
+   That first attempt never worked, but DMA sampling now works: see "DMA sampling" above.
+   The pixel clock comes from LEDC instead of the audio PLL.
 
 
 Also you can add more input pins by adding them in,

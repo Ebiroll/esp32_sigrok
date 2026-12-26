@@ -21,5 +21,7 @@ bool siggen_get(int ch, siggen_state_t *s);
 // Test signals (UART, PWM), see app_main.c
 void test_outputs_set(bool on);
 bool test_outputs_get(void);
+void test_baud_set(int baud);          // 300 .. 1000000
+int  test_baud_get(void);
 
 const char *siggen_func_name(siggen_func_t f);

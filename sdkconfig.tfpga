@@ -1,0 +1,5 @@
+# LilyGO T-FPGA, on top of sdkconfig.defaults and sdkconfig.defaults.esp32s3:
+#   idf.py -B build-tfpga -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-tfpga/sdkconfig \
+#          -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.tfpga" build
+CONFIG_BOARD_LILYGO_T_FPGA=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y

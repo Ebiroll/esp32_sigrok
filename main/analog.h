@@ -39,6 +39,8 @@ void trig_set_level(float volts);
 float trig_get_level(void);
 void trig_set_sweep(sweep_t s);
 sweep_t trig_get_sweep(void);
+void trig_set_holdoff(float seconds);   // :TRIGger:HOLDoff
+float trig_get_holdoff(void);
 void trig_force(void);                  // :TFORce
 void trig_level_50(void);               // :TLHAlf
 void set_time_offset(float seconds);    // screen centre relative to trigger
@@ -66,7 +68,18 @@ void start_sampling(bool single);
 void stop_aquisition(void);
 bool samples_finnished(void);
 
+typedef struct {
+    uint32_t seq;                       // counts the captures
+    int samples;
+    float interval;                     // s between two samples
+    float xorigin;                      // time of the first sample relative to the trigger
+    float rate;                         // samples/s that were really taken
+} capture_info_t;
+void get_capture_info(capture_info_t *info);    // of the published capture, lock it first
+
 uint32_t get_capture_count(void);
+void set_sigrok_client(bool on);        // see analog.c
+void stop_and_wait(void);               // stop_aquisition(), returns when the last capture is published
 int64_t get_sample_period_ns(void);
 void capture_lock(void);                // the published capture does not change until unlocked
 void capture_unlock(void);
