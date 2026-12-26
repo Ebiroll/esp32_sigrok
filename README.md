@@ -43,6 +43,7 @@ Ways of sampling, chosen automatically:
 | CH1 or CH2 is on, or is the trigger source | Every sample waits for the ADC | 10-20 kS/s |
 | Logic only, classic ESP32, 2 ms/div and faster | DMA, without a break (`main/digital_dma.c`) | up to 20 MS/s (tested on an ESP32 rev 1.0) |
 | Logic only, ESP32-S31, 2 ms/div and faster | DMA with the parallel input PARLIO (`main/digital_dma.c`) | up to 20 MS/s (**not yet tested on a real board**) |
+| Logic only, LilyGO T-FPGA | The FPGA samples (`fpga/la.v`) | up to 100 MS/s (tested with a signal from the ESP32-S3) |
 | Logic only, ESP32-S3 (on the classic ESP32 only if the DMA self test fails) | Tight loop on core 1 (`capture_fast()`) | up to about 4 MS/s |
 
 "Logic only" means CH1 and CH2 off and D0-D15 as the trigger source. When a time
@@ -125,11 +126,11 @@ idf.py -B build-tfpga -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-tfpga/sdkconfig \
 | D0-D7 | P6 pins 1-8 (IO18,21,16,17,12,10,14,13) |
 | D8-D10 | P8 pins 1, 2, 6 (IO11,15,8) |
 | CH1 / CH2 analog, 0-3.1 V | P8 pin 3 (IO7) / P8 pin 4 (IO9) |
-| Test outputs | P8 pin 8 (IO47) = UART, P8 pin 5 (IO48) = PWM |
+| Test output | P8 pin 8 (IO47) = UART. Leave P8 pin 5 (IO48) open |
 
 At power-up the firmware switches on the supplies of the FPGA (`main/board_power.c`). The log
-then says `power: FPGA power on`. The scope does not use the FPGA yet. This build has
-**not been tested on a real board yet**, only in the emulator.
+then says `power: FPGA power on`. On a real board the
+FPGA power, `blink`, the first SCPI replies and the logic analyzer below work.
 
 **FPGA signals: P5 takes 3.3 V, but P3 only 1.8 V.** The pins of P3 share their supply with
 the RAM inside the FPGA. The firmware does not change the battery charger settings.
@@ -141,6 +142,53 @@ the tools, for Linux and Windows. openFPGALoader must be 0.13 or newer to know t
 ```
 openFPGALoader -b lilygo-t-fpga blink.fs
 ```
+
+### 100 MS/s logic analyzer in the FPGA
+
+`fpga/la.v` records 8 inputs into 16384 samples, at 100.286 MS/s or slower, with a level and edge
+trigger. `main/fpga_la.c` reads it out over SPI. **[How the Verilog code works](fpga/README.md)** is
+explained in a separate file.
+
+![8 Mbaud UART in DSRemote](dsremote_fpga.png)
+
+*8 Mbaud UART, sampled by the FPGA at 100 MS/s on a real T-FPGA. For this picture the SCPI
+connection went over the USB cable, with a test build.*
+
+How fast this is:
+
+* The FPGA takes a sample of all 8 inputs every 10 ns. That is 25 times faster than the ESP32-S3
+  can do alone (about 4 MS/s).
+* One bit at 8 Mbaud lasts 125 ns, so there are 12 to 13 samples per bit. The whole text "sump UUU",
+  8 bytes, takes 10 us; one division in the picture is 1 us.
+* A recording has 16384 samples: 163 us at full speed, or longer at a lower rate.
+* Reading a recording into the ESP32-S3 takes 16 ms, so there is a gap between recordings. With
+  the test signal, which is sent about 14 times a second, all 14 per second were captured.
+
+At start the firmware lets the FPGA record a counter 20 times and checks every sample
+(`fpga: self test ok`). After that the FPGA samples D0-D7 whenever CH1 and CH2 are off and a
+logic input is the trigger source:
+
+| SCPI | D0-D7 |
+|---|---|
+| `:LA:FPGA ON` (default when the FPGA is loaded) | P5 pins 1-8. They read 0 while CH1 or CH2 is on |
+| `:LA:FPGA TEST` | as ON, but D0 is the UART test signal, over a wire inside the board |
+| `:LA:FPGA OFF` | the pins of the ESP32-S3, as without FPGA |
+
+With `TEST`, 100 of 100 messages were right at each of 115200, 1M, 2M, 5M and 8M baud
+(`:TEST:BAUD`). Signals from outside on P5 have not been tested yet.
+
+```
+cd fpga
+./test.sh                                 # simulation
+./build.sh la_top 100.3 "la.v pll100.v"   # -> build/la_top.fs
+openFPGALoader -b lilygo-t-fpga build/la_top.fs     # then reset the ESP32-S3
+```
+
+Link between the chips, measured on one board: GPIO1-FPGA pin 39, 2-44, 3-41, 4-43, 6-42.
+On this board GPIO5 (FPGA pin 40) is connected to GPIO3, and GPIO48 (P8 pin 5) to GPIO1. So GPIO5
+is not used, and there is no PWM test output.
+
+D0-D7 are P5 pins 1-8 (3.3 V only), pins 9 and 10 are GND.
 
 # ESP32-S31 (Mosaico board)
 

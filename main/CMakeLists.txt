@@ -12,6 +12,7 @@ idf_component_register(
         "analog.c"
         "digital_dma.c"
         "board_power.c"
+        "fpga_la.c"
         "app_main.c"
         "display.c"
         "siggen.c"

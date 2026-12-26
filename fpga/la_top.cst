@@ -1,0 +1,36 @@
+// Clock and link are in bank 1 / 0 (3.3 V), P5 is in bank 2 (3.3 V), the LED in bank 3 (1.8 V).
+// Link: CS = GPIO1, SCK = GPIO2, MOSI = GPIO3, MISO = GPIO6 of the ESP32-S3.
+// Pin 40 (GPIO5) is MISO in LilyGO's spi-blink example, but on the board this was tested on
+// it is connected to MOSI (pin 41): never drive it.
+// GPIO4 (pin 43) brings test signals from the ESP32-S3.
+IO_LOC "clk" 45;
+IO_PORT "clk" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC "cs_n" 39;
+IO_PORT "cs_n" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC "sck" 44;
+IO_PORT "sck" IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
+IO_LOC "mosi" 41;
+IO_PORT "mosi" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC "miso" 42;
+IO_PORT "miso" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC "link" 43;
+IO_PORT "link" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC "led" 15;
+IO_PORT "led" IO_TYPE=LVCMOS18 PULL_MODE=NONE DRIVE=8;
+// P5 pins 1-8 (IOR2A 2B 11A 11B 15A 15B 17A 17B). Pins 9, 10 are GND, 11 and 12 supply.
+IO_LOC "in[0]" 35;
+IO_PORT "in[0]" IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
+IO_LOC "in[1]" 34;
+IO_PORT "in[1]" IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
+IO_LOC "in[2]" 32;
+IO_PORT "in[2]" IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
+IO_LOC "in[3]" 31;
+IO_PORT "in[3]" IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
+IO_LOC "in[4]" 30;
+IO_PORT "in[4]" IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
+IO_LOC "in[5]" 29;
+IO_PORT "in[5]" IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
+IO_LOC "in[6]" 28;
+IO_PORT "in[6]" IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
+IO_LOC "in[7]" 27;
+IO_PORT "in[7]" IO_TYPE=LVCMOS33 PULL_MODE=DOWN;

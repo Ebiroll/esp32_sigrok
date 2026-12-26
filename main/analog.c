@@ -44,6 +44,9 @@
 #include "hal/adc_ll.h"
 #include "hal/adc_hal_common.h"
 #include "app-config.h"
+#if CONFIG_BOARD_LILYGO_T_FPGA
+#include "fpga_la.h"
+#endif
 #if DIGITAL_DMA
 #include "digital_dma.h"
 #include "dma_ring.h"
@@ -205,6 +208,9 @@ void logic_pin_restore(int gpio)
 
 static inline uint16_t logic_read(void)
 {
+#if CONFIG_BOARD_LILYGO_T_FPGA
+    if (fpga_la_get_mode() != FPGA_LA_OFF) return 0;    // D0-D7 are P5, only the FPGA sees them
+#endif
     uint64_t in = ((uint64_t)REG_READ(GPIO_IN1_REG) << 32) | REG_READ(GPIO_IN_REG);
     uint16_t v = 0;
     for (int i = 0; i < 16; i++) {
@@ -599,6 +605,102 @@ static cap_result_t capture_fast(int n, int64_t period, bool *triggered)
 }
 #endif
 
+#if CONFIG_BOARD_LILYGO_T_FPGA
+// D0-D7 from the logic analyzer in the FPGA, up to 100 MS/s
+#define FPGA_NS      (1e9f / (float)FPGA_LA_CLOCK)
+#define FPGA_MAX_NS  600000                     // its divider has 16 bits
+
+bool logic_use_fpga(int mode)
+{
+    if (!fpga_la_set_mode((fpga_la_mode_t)mode)) return false;
+    cfg_gen++;
+    return true;
+}
+
+static bool fpga_usable(int n, int64_t period)
+{
+    return fpga_la_get_mode() != FPGA_LA_OFF && digital_only(period) && period <= FPGA_MAX_NS;
+}
+
+// Captures and publishes one frame
+static cap_result_t capture_fpga(int n, int64_t period, bool *triggered)
+{
+    const uint32_t gen = cfg_gen;
+    const int pre = pre_trigger_samples(n, period);
+    const int bit = trig_src - TRIG_SRC_D0;
+    const TrigType_t slope = trig_slope;
+    // The FPGA samples at its own clock / div, at least as fast as asked for if that fits. The
+    // frame takes the nearest of these samples, so the time axis has no error that adds up.
+    int div = (int)(period / FPGA_NS + 0.01f);
+    if (div < 1) div = 1;
+    if (n * (float)period / (div * FPGA_NS) > FPGA_LA_SAMPLES - 8) div++;
+    const float ratio = (float)period / (div * FPGA_NS);
+    int fpre = (int)(pre * ratio + 0.5f) + 1;
+    if (fpre > FPGA_LA_SAMPLES - 2) fpre = FPGA_LA_SAMPLES - 2;
+    const uint8_t mask = bit < 8 ? 1u << bit : 0;
+    const fpga_la_config_t c = {
+        .link = fpga_la_get_mode() == FPGA_LA_TEST, .divider = (uint16_t)(div - 1),
+        // D8-D15 do not exist here: an edge that never comes
+        .mask = mask ? 0 : 1, .value = 0,
+        // (rises while it is low)
+        .rise = !mask ? 1 : slope != Neg ? mask : 0, .fall = slope != Pos ? mask : 0,
+        .pretrigger = (uint16_t)fpre,
+    };
+    while (esp_timer_get_time() < holdoff_until) {
+        if (stop_aq) return CAP_STOPPED;
+        if (cfg_gen != gen) return CAP_RESTART;
+        vTaskDelay(1);
+    }
+    const int64_t begin = esp_timer_get_time();
+    bool forced = false;
+    esp_err_t err = fpga_la_start(&c);
+    for (;;) {
+        if (stop_aq) return CAP_STOPPED;
+        if (cfg_gen != gen) return CAP_RESTART;
+        fpga_la_state_t state = FPGA_LA_IDLE;
+        if (err == ESP_OK) err = fpga_la_state(&state);
+        if (err != ESP_OK || state == FPGA_LA_IDLE || state > FPGA_LA_DONE) {
+            ESP_LOGE(TAG, "the FPGA does not answer, back to the pins of the ESP32");
+            logic_use_fpga(FPGA_LA_OFF);
+            return CAP_RESTART;
+        }
+        if (state == FPGA_LA_DONE) break;
+        const int64_t waited = esp_timer_get_time() - begin;
+        if (state == FPGA_LA_WAITING) {
+            if (waited > 50000) g_trig_state = Waiting;
+            if (!forced && (force_trig || (sweep == SWEEP_AUTO && waited > AUTO_TIMEOUT_US))) {
+                fpga_la_force();
+                forced = true;
+                force_trig = false;
+            }
+        }
+        vTaskDelay(1);
+    }
+    const uint8_t *raw = (const uint8_t *)ring.raw;
+    const int64_t end = esp_timer_get_time();
+    if (fpga_la_read((uint8_t *)ring.raw) != ESP_OK) return CAP_RESTART;
+    if (!forced) {
+        holdoff_until = end - (int64_t)((FPGA_LA_SAMPLES - fpre) * (div * FPGA_NS) / 1000)
+                        + (int64_t)(holdoff_s * 1e6f);
+    }
+    capture_lock();
+    for (int j = 0; j < n; j++) {
+        int s = fpre + (int)lroundf((j - pre) * ratio);
+        digital_in_values[j] = raw[s < 0 ? 0 : s >= FPGA_LA_SAMPLES ? FPGA_LA_SAMPLES - 1 : s];
+    }
+    memset(analog_bytes[0], mv_to_byte(0, 0), n);
+    memset(analog_bytes[1], mv_to_byte(1, 0), n);
+    pub_period_ns = period;
+    pub_pre = pre;
+    pub_rate = achieved_rate = 1e9f / (div * FPGA_NS);
+    last_samples = n;
+    capture_count++;
+    capture_unlock();
+    *triggered = !forced;
+    return CAP_DONE;
+}
+#endif
+
 #if DIGITAL_DMA
 static bool dma_failed = false;
 
@@ -772,6 +874,12 @@ static void sample_thread(void *param)
         {
 #if DIGITAL_DMA
             dma_stop();                         // the other ways use the same memory
+#endif
+#if CONFIG_BOARD_LILYGO_T_FPGA
+            if (fpga_usable(n, period)) {
+                res = capture_fpga(n, period, &triggered);
+                how = "FPGA, ";
+            } else
 #endif
 #if FAST_DIGITAL
             if (fast_usable(n, period)) {

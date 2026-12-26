@@ -27,6 +27,12 @@
 #include "driver/dac_oneshot.h"
 #include "driver/gptimer.h"
 #include "esp_rom_sys.h"
+#include "esp_idf_version.h"
+
+// Renamed in ESP-IDF 6.2; PlatformIO still ships 6.1.1, which only has the old name
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 2, 0)
+#define dac_oneshot_output_code dac_oneshot_output_voltage
+#endif
 
 static const char *TAG = "siggen";
 

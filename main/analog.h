@@ -59,6 +59,9 @@ uint8_t *get_values(void);              // CH1 in Rigol byte format
 uint8_t *get_values_ch(int ch);         // ch 0 = CH1, 1 = CH2
 uint16_t *get_digital_values(void);     // D0..D15
 void logic_pin_restore(int gpio);       // make a shared pin a logic input (or just floating) again
+#if CONFIG_BOARD_LILYGO_T_FPGA
+bool logic_use_fpga(int mode);           // fpga_la_mode_t, false if it can't
+#endif
 int logic_pin_gpio(int bit);            // GPIO of D0..D15, -1 if not connected to a pin
 
 void setTimescale(float scale);

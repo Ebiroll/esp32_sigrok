@@ -13,7 +13,11 @@
 // not share a pin with a logic input, or the jumper would short two outputs.
 #define UART_TEST_OUTPUT 1      // "sump UUU" on UART_OUTPUT_PIN
 #define UART_TEST_BAUD  2400    // at power-up, see :TEST:BAUD. CH1/CH2 are too slow for more
+#if CONFIG_BOARD_LILYGO_T_FPGA
+#define PWM_TEST_OUTPUT 0       // on the board tested, GPIO48 is connected to GPIO1, the CS of the FPGA
+#else
 #define PWM_TEST_OUTPUT  1      // square wave from LEDC on PULSE_PIN
+#endif
 #define PWM_TEST_FREQ_HZ 100
 
 #if CONFIG_IDF_TARGET_ESP32S31
@@ -81,6 +85,12 @@
 #define ANALOG_CH2_CHAN ADC_CHANNEL_8
 #define PMU_SDA_PIN     38
 #define PMU_SCL_PIN     39
+#define FPGA_CS_PIN     1       // link to the FPGA. 5 goes there too, but is tied to 3
+#define FPGA_SCK_PIN    2
+#define FPGA_MOSI_PIN   3
+#define FPGA_MISO_PIN   6
+#define FPGA_TEST_PIN   4       // the UART test signal, for :LA:FPGA TEST
+#define UART_TEST_MAX_BAUD 8000000      // the RMT repeats pulses at 10 MBaud
 #else
 #define LOGIC_PINS { 4, 5, 6, 7, 15, 16, 17, 18,      /* D0-D7 */ \
                      8, 9, 10, 11, 12, 13, 14, 21 }    /* D8-D15 */
@@ -137,3 +147,7 @@
 
 #define SCPI_PORT 5555
 #define SCPI_RIGOL_PORT 5556   // the same for sigrok's tcp-rigol: replies start with their length
+
+#ifndef UART_TEST_MAX_BAUD
+#define UART_TEST_MAX_BAUD 1000000
+#endif

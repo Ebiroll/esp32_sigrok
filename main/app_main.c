@@ -24,6 +24,7 @@ SOFTWARE.
 
 #include <string.h>
 #include "board_power.h"
+#include "fpga_la.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -38,6 +39,8 @@ SOFTWARE.
 #include "driver/ledc.h"
 #include "driver/rmt_tx.h"
 #include "soc/soc_caps.h"
+#include "soc/gpio_reg.h"
+#include "esp_rom_gpio.h"
 #include "app-config.h"
 #include "Header.h"
 #include "analog.h"
@@ -73,11 +76,11 @@ void KillAllThreads(void)
 // output on the pad, while it carries UART1 data at the byte level only.
 static volatile int test_baud = UART_TEST_BAUD;
 
-void test_baud_set(int baud) { if (baud >= 300 && baud <= 1000000) test_baud = baud; }
+void test_baud_set(int baud) { if (baud >= 300 && baud <= UART_TEST_MAX_BAUD) test_baud = baud; }
 int test_baud_get(void) { return test_baud; }
 
 // Fine steps for fast bits; slow ones would not fit in the 15 bits of a duration then
-static uint32_t rmt_resolution(int baud) { return baud >= 9600 ? 10000000 : 1000000; }
+static uint32_t rmt_resolution(int baud) { return baud > 1000000 ? 80000000 : baud >= 9600 ? 10000000 : 1000000; }
 
 static size_t uart_to_rmt(const char *msg, int baud, rmt_symbol_word_t *sym, size_t max)
 {
@@ -133,6 +136,12 @@ static void uart_test_open(int baud)
     rmt_copy_encoder_config_t enc_cfg = {};
     ESP_ERROR_CHECK(rmt_new_copy_encoder(&enc_cfg, &enc));
     ESP_ERROR_CHECK(rmt_enable(tx));
+#if CONFIG_BOARD_LILYGO_T_FPGA
+    // The same signal on the wire to the FPGA
+    gpio_set_direction(FPGA_TEST_PIN, GPIO_MODE_OUTPUT);
+    esp_rom_gpio_connect_out_signal(FPGA_TEST_PIN, REG_GET_FIELD(GPIO_FUNC0_OUT_SEL_CFG_REG + 4 * UART_OUTPUT_PIN,
+                                                                  GPIO_FUNC0_OUT_SEL), false, false);
+#endif
 }
 
 static void uart_test_close(void)
@@ -141,6 +150,9 @@ static void uart_test_close(void)
     rmt_del_encoder(enc);
     rmt_del_channel(tx);
     logic_pin_restore(UART_OUTPUT_PIN);
+#if CONFIG_BOARD_LILYGO_T_FPGA
+    logic_pin_restore(FPGA_TEST_PIN);
+#endif
 }
 
 static void uart_test_send(int baud)
@@ -229,7 +241,10 @@ void app_main(void)
         nvs_flash_erase();
         nvs_flash_init();
     }
-    board_power_init();
+    err = board_power_init();
+#if CONFIG_BOARD_LILYGO_T_FPGA
+    if (err == ESP_OK && fpga_la_init() == ESP_OK && fpga_la_self_test()) fpga_la_set_mode(FPGA_LA_ON);
+#endif
     display_init();
 
     siggen_init();

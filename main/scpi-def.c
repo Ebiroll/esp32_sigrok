@@ -49,6 +49,7 @@ int32_t memLen=1400;
 
 
 #ifdef START_SAMPLE_TASK
+#include "fpga_la.h"
 #include "analog.h"
 #endif
 
@@ -710,12 +711,42 @@ The double quotes are not returned.
 
 // Non-standard ":LA:PINS?": names of the pins behind D0..D15, separated by
 // commas, "-" for an input that has no pin on this chip.
+#if CONFIG_BOARD_LILYGO_T_FPGA
+// Non-standard ":LA:FPGA ON|OFF|TEST": D0-D7 are the FPGA inputs on P5 (ON), or the pins of the
+// ESP32-S3 (OFF). TEST: as ON, but D0 is the UART test signal, without a wire outside.
+static const scpi_choice_def_t fpga_modes[] = {
+    { "OFF", FPGA_LA_OFF }, { "ON", FPGA_LA_ON }, { "TEST", FPGA_LA_TEST }, SCPI_CHOICE_LIST_END };
+
+static scpi_result_t set_la_fpga(scpi_t * context) {
+    int32_t mode;
+    if (!SCPI_ParamChoice(context, fpga_modes, &mode, TRUE)) return SCPI_RES_ERR;
+    if (!logic_use_fpga(mode)) {
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_ERR;
+    }
+    return SCPI_RES_OK;
+}
+
+static scpi_result_t query_la_fpga(scpi_t * context) {
+    SCPI_ResultMnemonic(context, fpga_modes[fpga_la_get_mode()].name);
+    return SCPI_RES_OK;
+}
+#endif
+
 static scpi_result_t la_pins_query(scpi_t * context) {
     char names[16 * 8];
     int len = 0;
     for (int i = 0; i < 16; i++) {
         int gpio = logic_pin_gpio(i);
         if (i) names[len++] = ',';
+#if CONFIG_BOARD_LILYGO_T_FPGA
+        if (fpga_la_get_mode() != FPGA_LA_OFF) {
+            if (i == 0 && fpga_la_get_mode() == FPGA_LA_TEST) len += sprintf(names + len, "GPIO%d", FPGA_TEST_PIN);
+            else if (i < 8) len += sprintf(names + len, "P5.%d", i + 1);
+            else names[len++] = '-';
+            continue;
+        }
+#endif
         if (gpio >= 0) len += snprintf(names + len, sizeof(names) - len, "GPIO%d", gpio);
         else names[len++] = '-';
     }
@@ -761,7 +792,7 @@ static scpi_result_t query_test_output(scpi_t * context) {
 static scpi_result_t set_test_baud(scpi_t * context) {
     int32_t baud;
     if (!SCPI_ParamInt32(context, &baud, TRUE)) return SCPI_RES_ERR;
-    if (baud < 300 || baud > 1000000) {
+    if (baud < 300 || baud > UART_TEST_MAX_BAUD) {
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         return SCPI_RES_ERR;
     }
@@ -1944,6 +1975,10 @@ const scpi_command_t scpi_commands[] = {
 
     { .pattern = ":LA:STAT?", .callback = la_stat_query,},
     { .pattern = ":LA:PINS?", .callback = la_pins_query,},
+#if CONFIG_BOARD_LILYGO_T_FPGA
+    { .pattern = ":LA:FPGA", .callback = set_la_fpga,},
+    { .pattern = ":LA:FPGA?", .callback = query_la_fpga,},
+#endif
     { .pattern = ":WAVeform:FRAMe?", .callback = wav_frame,},
     { .pattern = ":SYSTem:PINS?", .callback = sys_pins_query,},
     { .pattern = ":TEST:OUTPut", .callback = set_test_output,},
