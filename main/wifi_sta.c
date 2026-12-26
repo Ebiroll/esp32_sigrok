@@ -24,10 +24,7 @@
 #include "esp_system.h"
 #include "nvs.h"
 #include "driver/uart.h"
-#include "soc/soc_caps.h"
-#if SOC_USB_SERIAL_JTAG_SUPPORTED
-#include "hal/usb_serial_jtag_ll.h"
-#endif
+#include "usb_scpi.h"
 #include "display.h"
 #include "wifi_sta.h"
 
@@ -82,10 +79,11 @@ static esp_err_t creds_save(const creds_t *c)
 static int console_getc(void)
 {
     uint8_t c;
-    if (uart_read_bytes(CONFIG_ESP_CONSOLE_UART_NUM, &c, 1, pdMS_TO_TICKS(20)) == 1) return c;
-#if SOC_USB_SERIAL_JTAG_SUPPORTED
-    if (usb_serial_jtag_ll_rxfifo_data_available() && usb_serial_jtag_ll_read_rxfifo(&c, 1) == 1) return c;
+#if USB_SCPI
+    const int u = usb_console_getc();
+    if (u >= 0) return u;
 #endif
+    if (uart_read_bytes(CONFIG_ESP_CONSOLE_UART_NUM, &c, 1, pdMS_TO_TICKS(20)) == 1) return c;
     return -1;
 }
 

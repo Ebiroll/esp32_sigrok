@@ -25,6 +25,7 @@ SOFTWARE.
 #include <string.h>
 #include "board_power.h"
 #include "fpga_la.h"
+#include "usb_scpi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -236,6 +237,9 @@ static void test_task(void *arg)
 
 void app_main(void)
 {
+#if USB_SCPI
+    usb_console_init();
+#endif
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         nvs_flash_erase();
@@ -260,6 +264,9 @@ void app_main(void)
     // Power up in RUN like a real scope, so a client sees live data at once.
     start_sampling(false);
     scpi_server_init(NULL);
+#if USB_SCPI
+    usb_scpi_ready();
+#endif
 #endif
 #if defined(SUMP_ON_NETWORK) || defined(SUMP_OVER_UART)
     sump_init();

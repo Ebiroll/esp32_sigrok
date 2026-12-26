@@ -72,6 +72,29 @@ answers for 30 s, the known network is tried again. The menuconfig values are
 only used until something has been saved. The password is stored unencrypted;
 `idf.py erase-flash` removes it.
 
+# Without Wi-Fi: over the USB cable
+
+On the ESP32-S3, the scope also works over its own USB port (the one of the chip, not of a separate
+USB-to-serial converter). On the PC (Linux or macOS, needs only Python 3):
+
+```
+tools/usb_scope.py              # or with the port: tools/usb_scope.py /dev/ttyACM0
+```
+
+It shows the log, and what you type goes to the board. So **the Wi-Fi menu above works here too**,
+as in any other serial terminal. While it runs, connect DSRemote to the address `127.0.0.1`, or
+PulseView to `tcp-rigol/127.0.0.1/5556`.
+
+* While a client is connected, the port carries only its data: no log and no Wi-Fi menu. Both are
+  back when it disconnects, and 5 s after the program or the cable is gone.
+* Close other serial terminals first. The rule of one client at a time holds here too, together
+  with Wi-Fi.
+* On a T-FPGA, about 97 frames per second of 1400 logic samples were read, for 75 s without an error.
+  The ESP32-S31 has the same code, but it has **not been tested** there. The classic ESP32 has no
+  such USB port.
+
+How the port is switched is described in `main/usb_scpi.c`.
+
 # Testing the logic inputs and the protocol decoder
 
 The UART test output sends "sump UUU" at 2400 baud, 8N1, about 14 times a
@@ -151,8 +174,8 @@ explained in a separate file.
 
 ![8 Mbaud UART in DSRemote](dsremote_fpga.png)
 
-*8 Mbaud UART, sampled by the FPGA at 100 MS/s on a real T-FPGA. For this picture the SCPI
-connection went over the USB cable, with a test build.*
+*8 Mbaud UART, sampled by the FPGA at 100 MS/s on a real T-FPGA. DSRemote was
+connected [over the USB cable](#without-wi-fi-over-the-usb-cable).*
 
 How fast this is:
 

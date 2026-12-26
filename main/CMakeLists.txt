@@ -17,6 +17,7 @@ idf_component_register(
         "display.c"
         "siggen.c"
         "wifi_sta.c"
+        "usb_scpi.c"
         "scpi-def.c"
         "scpi_sock_server.c"
     INCLUDE_DIRS "."
@@ -36,6 +37,8 @@ idf_component_register(
         esp_driver_dac
         esp_driver_gptimer
         esp_driver_i2c
+        esp_driver_usb_serial_jtag
+        vfs
         ${parlio}
         nvs_flash
         lwip
